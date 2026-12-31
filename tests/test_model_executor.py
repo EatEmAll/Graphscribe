@@ -8,6 +8,7 @@ import pytest
 from notebooklm_graph_pipe.runtime.model_executor import (
     ExecutionPolicy,
     ModelExecutor,
+    ModelQuotaError,
     ModelRequest,
     ModelUsage,
 )
@@ -108,3 +109,22 @@ def test_model_fingerprint_includes_contract() -> None:
     assert executor.model_fingerprint("answer", {"version": 1}) != executor.model_fingerprint(
         "answer", {"version": 2}
     )
+
+
+def test_executor_does_not_retry_a_quota_refusal() -> None:
+    class Refused:
+        provider = "fake"
+        model = "fake-1"
+        calls = 0
+
+        def execute(self, request):
+            self.calls += 1
+            raise ModelQuotaError("The fake subscription refused the call for quota.")
+
+    adapter = Refused()
+    executor = ModelExecutor({"fake": adapter}, {"answer": "fake"})
+
+    with pytest.raises(ModelQuotaError):
+        executor.execute_json(_request())
+
+    assert adapter.calls == 1

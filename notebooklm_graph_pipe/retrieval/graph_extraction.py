@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Callable, Protocol
 
@@ -15,9 +15,18 @@ from notebooklm_graph_pipe.runtime.llm_routing import (
     PromptRoleConfig,
     resolve_prompt_role,
 )
-from notebooklm_graph_pipe.runtime.llm_json_utils import build_single_prompt_clients
+from notebooklm_graph_pipe.runtime.llm_json_utils import (
+    CLI_CONCURRENCY,
+    SubscriptionCliClient,
+    build_single_prompt_clients,
+)
 from notebooklm_graph_pipe.runtime.model_adapters import RoutedJsonAdapter
-from notebooklm_graph_pipe.runtime.model_executor import ExecutionPolicy, ModelExecutor, ModelRequest
+from notebooklm_graph_pipe.runtime.model_executor import (
+    ExecutionPolicy,
+    ModelExecutor,
+    ModelQuotaError,
+    ModelRequest,
+)
 
 GRAPH_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -194,6 +203,16 @@ class GraphExtractionWorker:
             default_model="deepseek/deepseek-v4.1-flash",
         )
         client = build_single_prompt_clients(role.client)[role.client]
+        # The timeout spans both attempts. Dense parents spend most of the output-token cap on
+        # thinking: deepseek-v4.1-flash calls took up to 441 seconds, and 6 of 54 in
+        # RatchetLab#572's rebuild reasoned to the cap and ended incomplete, so the budget leaves
+        # room for the retry after one such runaway call.
+        timeout_seconds = 900.0
+        if isinstance(client, SubscriptionCliClient):
+            # A CLI call has its own limit, so each of the two attempts gets half the budget, and
+            # parents beyond the CLI's call slots would spend their budget waiting for one.
+            client = replace(client, timeout_seconds=min(client.timeout_seconds, timeout_seconds / 2))
+            max_concurrency = min(max_concurrency, CLI_CONCURRENCY)
         executor = ModelExecutor(
             {GRAPH_EXTRACTION_ROLE: RoutedJsonAdapter(role, client)},
             {GRAPH_EXTRACTION_ROLE: GRAPH_EXTRACTION_ROLE},
@@ -201,11 +220,7 @@ class GraphExtractionWorker:
                 GRAPH_EXTRACTION_ROLE: ExecutionPolicy(
                     max_concurrency=max_concurrency,
                     max_attempts=2,
-                    # The timeout spans both attempts. Dense parents spend most of the output-token
-                    # cap on thinking: deepseek-v4.1-flash calls took up to 441 seconds, and 6 of 54
-                    # in RatchetLab#572's rebuild reasoned to the cap and ended incomplete, so the
-                    # budget leaves room for the retry after one such runaway call.
-                    timeout_seconds=900.0,
+                    timeout_seconds=timeout_seconds,
                 )
             },
             cache_path=cache_path,
@@ -264,7 +279,8 @@ class GraphExtractionWorker:
                         **marker,
                     )
                     return "completed"
-                except GraphCapacityError:
+                except (GraphCapacityError, ModelQuotaError):
+                    # Both end the run: the paper must not be finalized around a missing parent.
                     raise
                 except Exception as exc:
                     self.store.fail_parent_graph(
@@ -277,7 +293,7 @@ class GraphExtractionWorker:
         tasks = [asyncio.create_task(process(parent)) for parent in parents]
         try:
             outcomes = await asyncio.gather(*tasks)
-        except GraphCapacityError:
+        except (GraphCapacityError, ModelQuotaError):
             for task in tasks:
                 if not task.done():
                     task.cancel()

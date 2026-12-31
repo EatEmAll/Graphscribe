@@ -15,6 +15,10 @@ from typing import Any, Callable, Protocol, Sequence
 from jsonschema import ValidationError, validate
 
 
+class ModelQuotaError(RuntimeError):
+    """A subscription refused a call for quota, so no retry on the same route can succeed."""
+
+
 @dataclass(frozen=True)
 class ModelRequest:
     role: str
@@ -232,6 +236,8 @@ class ModelExecutor:
                     self.cache.set(key, result)
                 self.metrics.record(request, result)
                 return result
+            except ModelQuotaError:
+                raise
             except Exception as exc:
                 last_error = exc
                 if attempt >= policy.max_attempts or not self.transient_error(exc):
