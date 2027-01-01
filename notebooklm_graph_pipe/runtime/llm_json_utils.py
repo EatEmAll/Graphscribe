@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -66,16 +67,6 @@ CODEX_SETTINGS = (
 )
 # Item types a Codex call may report. Anything else is a tool at work.
 CODEX_ALLOWED_ITEMS = frozenset({"agent_message", "reasoning", "error"})
-# Read only in a CLI's own report of a failed call, never in a model's answer.
-_QUOTA_PATTERN = re.compile(
-    r"usage[ _-]?limit|rate[ _-]?limit|session[ _-]?limit|weekly[ _-]?limit|hit your [\w-]* ?limit|"
-    r"limit reached|out of (extra )?usage|insufficient_quota|quota|\b429\b",
-    re.IGNORECASE,
-)
-
-
-class ModelQuotaError(RuntimeError):
-    """A subscription refused a call for quota, so trying the same route again cannot succeed."""
 
 
 @dataclass(frozen=True)
@@ -269,8 +260,6 @@ def generate_json_payload(
         except Exception as exc:
             _log_call(*call, source=exc, error_type=type(exc).__name__)
             last_error = f"{type(exc).__name__}: {exc}"
-            if isinstance(exc, ModelQuotaError):
-                return None, f"Model request failed: {last_error}"
             if attempt < attempts and (retry_on_exception is None or retry_on_exception(exc)):
                 if retry_sleep_seconds > 0:
                     time.sleep(retry_sleep_seconds * attempt)
@@ -504,12 +493,17 @@ def _with_usage(error: Exception, usage: dict[str, Any] | None) -> Exception:
     return error
 
 
-def _cli_failure(client_name: str, detail: str, message: str, usage: dict[str, Any] | None = None) -> Exception:
-    if _QUOTA_PATTERN.search(detail):
-        # The CLI's own text can name the account and its reset time, so none of it is kept.
-        return _with_usage(ModelQuotaError(f"The {client_name} subscription refused the call for quota."), usage)
-    detail = detail.strip()[-500:]
-    return _with_usage(RuntimeError(f"{message}: {detail}" if detail else message), usage)
+def _cli_failure(
+    client_name: str, completed: subprocess.CompletedProcess[str], usage: dict[str, Any] | None = None
+) -> Exception:
+    # The CLI's own text can name the account and its quota reset time, and the returned error
+    # travels into API responses and receipts, so that text goes to the local log only.
+    logging.getLogger(__name__).warning(
+        "%s CLI failed: %s", client_name, (completed.stderr or completed.stdout).strip()[-500:]
+    )
+    return _with_usage(
+        RuntimeError(f"The {client_name} CLI call failed with exit code {completed.returncode}."), usage
+    )
 
 
 def _generate_codex_response(
@@ -573,17 +567,8 @@ def _generate_codex_response(
                 name: event["usage"].get(name)
                 for name in ("input_tokens", "cached_input_tokens", "output_tokens")
             }
-    failures = [event for event in events if event.get("type") in {"error", "turn.failed"}]
-    if completed.returncode != 0 or any(event.get("type") == "turn.failed" for event in failures):
-        reported = " ".join(
-            str(event.get("message") or (event.get("error") or {}).get("message") or "") for event in failures
-        )
-        raise _cli_failure(
-            "codex",
-            reported.strip() or completed.stderr,
-            f"codex CLI exited with code {completed.returncode}",
-            usage,
-        )
+    if completed.returncode != 0 or any(event.get("type") == "turn.failed" for event in events):
+        raise _cli_failure("codex", completed, usage)
     used = sorted({
         str((event.get("item") or {}).get("type"))
         for event in events
@@ -636,9 +621,7 @@ def _generate_claude_response(
         args.extend(["--effort", reasoning_effort])
     completed = _run_cli(args, prompt=prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
     if completed.returncode != 0:
-        raise _cli_failure(
-            "claude", completed.stderr or completed.stdout, f"claude CLI exited with code {completed.returncode}"
-        )
+        raise _cli_failure("claude", completed)
     try:
         envelope = json.loads(completed.stdout)
     except json.JSONDecodeError as exc:

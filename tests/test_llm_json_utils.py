@@ -206,41 +206,21 @@ def test_codex_permission_profile_hides_a_host_file(tmp_path: Path) -> None:
         ("codex", "", "stream error: exceeded retry limit, last status: 429 Too Many Requests"),
     ],
 )
-def test_quota_refusal_is_not_retried_and_keeps_no_cli_text(
+def test_failed_cli_call_returns_none_of_the_cli_text(
     monkeypatch: pytest.MonkeyPatch, client_name: str, stdout: str, stderr: str
 ) -> None:
-    calls = []
-
     def fake_run(args, *, prompt, cwd, timeout_seconds):
-        calls.append(args)
         return subprocess.CompletedProcess(args, 1, stdout, stderr)
 
     monkeypatch.setattr(utils, "_run_cli", fake_run)
 
-    payload, error = call(client_name, max_attempts=3)
+    payload, error = call(client_name, max_attempts=2)
 
     assert payload is None
-    assert len(calls) == 1
-    assert error == f"Model request failed: ModelQuotaError: The {client_name} subscription refused the call for quota."
-
-
-def test_answer_text_about_limits_is_not_a_quota_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
-    payload = '{"note":"the usage limit reached 429"}'
-    monkeypatch.setattr(utils, "_run_cli", fake_codex({}, payload=payload))
-
-    assert call("codex") == ({"note": "the usage limit reached 429"}, "")
-
-
-def test_other_cli_failures_stay_ordinary_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    def fake_run(args, *, prompt, cwd, timeout_seconds):
-        return subprocess.CompletedProcess(args, 2, "", "unknown option --strict-config")
-
-    monkeypatch.setattr(utils, "_run_cli", fake_run)
-
-    payload, error = call("codex")
-
-    assert payload is None
-    assert "unknown option" in error
+    assert error == (
+        "Model request failed after retries: RuntimeError: "
+        f"The {client_name} CLI call failed with exit code 1."
+    )
 
 
 def test_every_call_is_logged_with_its_tokens_and_without_text(
