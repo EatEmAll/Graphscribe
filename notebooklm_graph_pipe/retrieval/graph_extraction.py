@@ -82,11 +82,6 @@ class LangChainGraphTransformer:
             if not key:
                 raise RuntimeError("Set OPENAI_API_KEY for graph extraction.")
             return ChatOpenAI(api_key=key, model=self.role.model, temperature=0)
-        if self.role.client == "openrouter":
-            key = os.environ.get("OPENROUTER_API_KEY", "")
-            if not key:
-                raise RuntimeError("Set OPENROUTER_API_KEY for graph extraction.")
-            return ChatOpenAI(api_key=key, base_url="https://openrouter.ai/api/v1", model=self.role.model, temperature=0)
         raise ValueError(f"Unsupported graph extraction client: {self.role.client}")
 
     async def transform(self, text: str, parent_id: str) -> Any:
@@ -200,12 +195,8 @@ class GraphExtractionWorker:
         max_concurrency: int = 4,
         vocabulary: EntityVocabulary | None = None,
     ) -> "GraphExtractionWorker":
-        role = resolve_prompt_role(
-            config_path,
-            GRAPH_EXTRACTION_ROLE,
-            default_client="openrouter_json",
-            default_model="deepseek/deepseek-v4.1-flash",
-        )
+        # No default model: the routing config says which model extracts, or "none".
+        role = resolve_prompt_role(config_path, GRAPH_EXTRACTION_ROLE)
         if role.client == "none":
             return cls(
                 store,
@@ -224,8 +215,7 @@ class GraphExtractionWorker:
                     max_concurrency=max_concurrency,
                     max_attempts=2,
                     # The timeout spans both attempts. Dense parents spend most of the output-token
-                    # cap on thinking: deepseek-v4.1-flash calls took up to 441 seconds, and 6 of 54
-                    # in RatchetLab#572's rebuild reasoned to the cap and ended incomplete, so the
+                    # cap on thinking, and a call can reason to the cap and end incomplete, so the
                     # budget leaves room for the retry after one such runaway call.
                     timeout_seconds=900.0,
                 )

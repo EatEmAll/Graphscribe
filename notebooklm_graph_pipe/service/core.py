@@ -90,6 +90,7 @@ class CorpusService:
         )
         baseline_answerer = self.runtimes.get_answerer(entry)
         preview_answerer = replace(baseline_answerer, retriever=preview)
+        judge_model = EvaluationModel.from_routing_config(self.runtimes.llm_routing_config)
         measurement = measure_staged_revision(
             list(payload["questions"]),
             staged_document_id=record.document_id,
@@ -99,8 +100,9 @@ class CorpusService:
             preview_answer=lambda question, mode: preview_answerer.answer(
                 question, mode=mode, include_cited_text=True
             ),
-            judge=EvaluationModel.from_routing_config(self.runtimes.llm_routing_config).judge,
+            judge=judge_model.judge,
         )
+        measurement["judge"] = judge_model.judge_identity()
         binding = self.ingestions.record_measurement(ingestion_id, measurement)
         return {
             "schema_version": "graphscribe-staged-measurement-v1",
@@ -110,6 +112,7 @@ class CorpusService:
             "revision_id": record.revision_id,
             "report_sha256": binding["report_sha256"],
             "question_set_sha256": measurement["question_set_sha256"],
+            "judge": measurement["judge"],
             "metrics": measurement["metrics"],
             "diagnostics": measurement["diagnostics"],
             "questions": measurement["questions"],

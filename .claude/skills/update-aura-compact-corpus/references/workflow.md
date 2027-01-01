@@ -20,6 +20,6 @@ Use the operator's local Aura compact workflow notes as the canonical command re
 | Post-consolidation quality fails | Restore the exported on-demand Aura snapshot; revision rollback is insufficient. |
 | All gates pass | Accept the active revision, then garbage-collect inactive revisions. |
 
-## Routine versus full consolidation
+## Consolidation scope
 
-Routine batches use selected revision IDs. Established entities are candidate targets, but established-to-established pairs are excluded. Schedule a full self-improving run only for an ontology or schema change, a large domain shift, or a measured global regression that delta passes cannot correct.
+Consolidation merges lemmatized duplicate names among the entities grounded in the selected revision IDs, and calls no model.

@@ -450,6 +450,7 @@ class CorpusIngestionManager:
         record.measurement = {
             "report_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
             "question_set_sha256": measurement["question_set_sha256"],
+            "judge": measurement.get("judge"),
             "metrics": measurement["metrics"],
             "measured_at": utc_now(),
         }
