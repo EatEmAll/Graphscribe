@@ -6,9 +6,6 @@ from types import SimpleNamespace
 import pytest
 
 from notebooklm_graph_pipe.retrieval.graph_extraction import GraphCapacityError, GraphExtractionWorker
-from notebooklm_graph_pipe.runtime import llm_json_utils
-from notebooklm_graph_pipe.runtime.llm_routing import GRAPH_EXTRACTION_ROLE
-from notebooklm_graph_pipe.runtime.model_executor import ModelQuotaError
 
 
 class Store:
@@ -72,37 +69,3 @@ def test_worker_confines_pending_and_finalization_to_one_revision() -> None:
     store = Store()
     asyncio.run(GraphExtractionWorker(store, Transformer()).run_batch(revision_id="r1"))
     assert store.scopes == [("pending", "r1"), ("finalize", "r1")]
-
-
-def test_worker_stops_the_whole_paper_on_a_quota_refusal() -> None:
-    store = Store()
-
-    class RefusedTransformer:
-        async def transform(self, text, parent_id):
-            raise ModelQuotaError("The claude subscription refused the call for quota.")
-
-    with pytest.raises(ModelQuotaError):
-        asyncio.run(GraphExtractionWorker(store, RefusedTransformer()).run_batch())
-
-    assert store.failed == []
-    assert store.saved == []
-    assert ("finalize", None) not in store.scopes
-
-
-@pytest.mark.parametrize(("configured", "expected"), [("600", 450.0), ("30", 30.0)])
-def test_cli_extraction_shares_its_timeout_and_call_slots(
-    monkeypatch: pytest.MonkeyPatch, tmp_path, configured: str, expected: float
-) -> None:
-    monkeypatch.setattr(llm_json_utils.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setenv("LLM_CLI_TIMEOUT_SECONDS", configured)
-    config = tmp_path / "routing.json"
-    config.write_text(
-        '{"single_prompt": {"graph_extraction": {"client": "claude", "model": "model-1", "reasoning_effort": "low"}}}',
-        encoding="utf-8",
-    )
-
-    worker = GraphExtractionWorker.from_routing_config(Store(), str(config), max_concurrency=4)
-
-    adapter = worker.transformer.executor.adapters[GRAPH_EXTRACTION_ROLE]
-    assert adapter.client.timeout_seconds == expected
-    assert worker.max_concurrency == 2

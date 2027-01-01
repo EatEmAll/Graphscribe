@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from notebooklm_graph_pipe.retrieval.entity_vocabulary import EntityVocabulary
+from notebooklm_graph_pipe.runtime.llm_routing import EVALUATION_JUDGE_ROLE, resolve_prompt_role
 from notebooklm_graph_pipe.retrieval.graph_extraction import ExecutorGraphTransformer, GraphExtractionWorker
 from notebooklm_graph_pipe.runtime.llm_routing import GRAPH_EXTRACTION_ROLE
 from notebooklm_graph_pipe.runtime.model_executor import ModelExecutor, ModelUsage
@@ -205,8 +206,71 @@ def test_store_marks_fingerprint_and_scopes_backfill_to_active_revisions() -> No
     status_query, status_parameters = calls[-1]
     assert "parent.graph_vocabulary_fingerprint = $vocabulary_fingerprint" in status_query
     assert status_parameters["vocabulary_fingerprint"] == "fp"
+    # Null removes the property, so only a parent no model extracted carries it.
+    assert "parent.graph_extraction_skipped = $extraction_skipped" in status_query
+    assert status_parameters["extraction_skipped"] is None
+    store.persist_parent_graph("p1", [], SimpleNamespace(nodes=[], relationships=[]), "r1", extraction_skipped=True)
+    assert calls[-1][1]["extraction_skipped"] is True
 
     assert store.vocabulary_graph_parents("(?is).*x.*", "fp", 5) == []
     query, parameters = calls[-1]
     assert "ACTIVE_REVISION" in query and "parent.text =~ $mention_pattern" in query
     assert parameters == {"corpus_id": "corpus", "mention_pattern": "(?is).*x.*", "vocabulary_fingerprint": "fp", "limit": 5}
+
+
+class SkippingStore(BackfillStore):
+    def pending_graph_parents(self, limit, *, revision_id=None):
+        return [
+            {"revision_id": "r1", "parent_id": "p1", "text": "A walk-forward test.", "child_ids": ["c1"]},
+            {"revision_id": "r1", "parent_id": "p2", "text": "Nothing known.", "child_ids": ["c2"]},
+        ]
+
+    def persist_parent_graph(self, parent_id, child_ids, graph_document, revision_id=None, **marker):
+        self.saved.append((parent_id, [node.id for node in graph_document.nodes], graph_document.relationships, marker))
+
+    def finalize_graph_revisions(self, revision_id=None):
+        return 1
+
+
+def _skipping_worker(store, tmp_path, vocabulary) -> GraphExtractionWorker:
+    config = tmp_path / "routing.json"
+    config.write_text('{"single_prompt": {"graph_extraction": {"client": "none"}}}', encoding="utf-8")
+    return GraphExtractionWorker.from_routing_config(store, str(config), vocabulary=vocabulary)
+
+
+def test_a_skipped_extraction_links_known_concepts_without_a_model_and_records_it(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(
+        "notebooklm_graph_pipe.retrieval.graph_extraction.build_single_prompt_clients",
+        lambda *names: pytest.fail("no model client may be built"),
+    )
+    vocabulary = EntityVocabulary.from_payload(PAYLOAD)
+    store = SkippingStore()
+
+    summary = asyncio.run(_skipping_worker(store, tmp_path, vocabulary).run_batch(revision_id="r1"))
+
+    assert (summary["completed"], summary["failed"]) == (2, 0)
+    known = [concept.id for concept in vocabulary.mentioned("A walk-forward test.")]
+    assert known
+    marker = {"vocabulary_fingerprint": vocabulary.fingerprint, "extraction_skipped": True}
+    assert store.saved == [("p1", known, [], marker), ("p2", [], [], marker)]
+
+
+def test_a_skipped_extraction_never_backfills_parents_a_model_extracted(tmp_path) -> None:
+    store = SkippingStore()
+    worker = _skipping_worker(store, tmp_path, EntityVocabulary.from_payload(PAYLOAD))
+
+    with pytest.raises(ValueError, match="requires a graph extraction model"):
+        asyncio.run(worker.run_vocabulary_backfill())
+
+    assert store.saved == []
+
+
+def test_only_graph_extraction_can_go_without_a_model(tmp_path) -> None:
+    config = tmp_path / "routing.json"
+    config.write_text('{"single_prompt": {"evaluation_judge": {"client": "none"}}}', encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unsupported client 'none'"):
+        resolve_prompt_role(str(config), EVALUATION_JUDGE_ROLE, default_client="genai", default_model="m")

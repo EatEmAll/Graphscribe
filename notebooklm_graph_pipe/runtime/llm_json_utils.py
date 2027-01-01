@@ -19,14 +19,13 @@ from google import genai
 from google.genai import types
 from openai import OpenAI
 
-from .model_executor import ModelQuotaError
-
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
 # Route decision requests only to providers that neither collect nor retain request data.
 OPENROUTER_DECISIONS_PROVIDER: dict[str, Any] = {"data_collection": "deny", "zdr": True}
 # The openrouter_json client asks for JSON output and uses only providers that do not collect request data.
 OPENROUTER_JSON_PROVIDER: dict[str, Any] = {"data_collection": "deny"}
+CLI_JSON_SCHEMA: dict[str, Any] = {"type": "object", "additionalProperties": True}
 CODEX_CLI_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {"payload": {"type": "string"}},
@@ -73,6 +72,10 @@ _QUOTA_PATTERN = re.compile(
     r"limit reached|out of (extra )?usage|insufficient_quota|quota|\b429\b",
     re.IGNORECASE,
 )
+
+
+class ModelQuotaError(RuntimeError):
+    """A subscription refused a call for quota, so trying the same route again cannot succeed."""
 
 
 @dataclass(frozen=True)
@@ -464,7 +467,6 @@ def _generate_structured_response(
             prompt=prompt,
             system_instruction=system_instruction,
             reasoning_effort=reasoning_effort,
-            response_schema=response_schema,
         )
     raise ValueError(f"Unsupported single-prompt client '{client_name}'.")
 
@@ -476,20 +478,23 @@ def _generate_cli_response(
     prompt: str,
     system_instruction: str,
     reasoning_effort: str | None,
-    response_schema: dict[str, Any] | None = None,
 ) -> CliResponse:
-    """Ask a subscription CLI for one JSON object, without tools, user settings or host access."""
-    schema_json = json.dumps(response_schema, separators=(",", ":")) if response_schema else None
+    if client.name == "codex":
+        response_instruction = (
+            "Return only one object matching the supplied schema. Serialize the requested JSON object "
+            "as a JSON string in the payload field."
+        )
+    else:
+        response_instruction = "Return only one JSON object that satisfies the supplied JSON schema."
+    combined_prompt = f"{system_instruction.strip()}\n\n{response_instruction}\n\n{prompt.strip()}"
     run = _generate_codex_response if client.name == "codex" else _generate_claude_response
     with tempfile.TemporaryDirectory(prefix=f"llm-{client.name}-") as temp_dir:
         return run(
             client,
             Path(temp_dir),
             model_name=model_name,
-            prompt=prompt,
-            system_instruction=system_instruction.strip(),
+            prompt=combined_prompt,
             reasoning_effort=reasoning_effort,
-            schema_json=schema_json,
         )
 
 
@@ -513,9 +518,7 @@ def _generate_codex_response(
     *,
     model_name: str,
     prompt: str,
-    system_instruction: str,
     reasoning_effort: str | None,
-    schema_json: str | None,
 ) -> CliResponse:
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     for name in ("AGENTS.md", "AGENTS.override.md"):
@@ -524,13 +527,7 @@ def _generate_codex_response(
             raise RuntimeError(f"Codex CLI home holds {name}; set CODEX_HOME to a directory without it.")
     schema_path = temp_path / "output-schema.json"
     output_path = temp_path / "response.json"
-    schema_path.write_text(json.dumps(CODEX_CLI_JSON_SCHEMA), encoding="utf-8")
-    instruction = (
-        "Return only one object matching the supplied schema. Serialize the requested JSON object "
-        "as a JSON string in the payload field."
-    )
-    if schema_json:
-        instruction += f"\nThe requested JSON object must satisfy this JSON schema: {schema_json}"
+    schema_path.write_text(json.dumps(CODEX_CLI_JSON_SCHEMA, separators=(",", ":")), encoding="utf-8")
     args = [
         client.executable,
         "exec",
@@ -557,12 +554,7 @@ def _generate_codex_response(
     args.extend([
         "--output-schema", str(schema_path), "--output-last-message", str(output_path), "--model", model_name, "-",
     ])
-    completed = _run_cli(
-        args,
-        prompt=f"{system_instruction}\n\n{instruction}\n\n{prompt.strip()}",
-        cwd=temp_path,
-        timeout_seconds=client.timeout_seconds,
-    )
+    completed = _run_cli(args, prompt=prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
 
     events = []
     for line in completed.stdout.splitlines():
@@ -616,81 +608,47 @@ def _generate_codex_response(
     return CliResponse(output_text=payload.strip(), usage=usage)
 
 
-def _claude_usage(envelope: dict[str, Any]) -> dict[str, Any]:
-    usage = envelope.get("usage") or {}
-    cached = usage.get("cache_read_input_tokens") or 0
-    return {
-        "input_tokens": (usage.get("input_tokens") or 0) + (usage.get("cache_creation_input_tokens") or 0) + cached,
-        "cached_input_tokens": cached,
-        "output_tokens": usage.get("output_tokens"),
-        "cost_usd": envelope.get("total_cost_usd"),
-        "served_models": sorted(envelope.get("modelUsage") or {}),
-    }
-
-
 def _generate_claude_response(
     client: SubscriptionCliClient,
     temp_path: Path,
     *,
     model_name: str,
     prompt: str,
-    system_instruction: str,
     reasoning_effort: str | None,
-    schema_json: str | None,
 ) -> CliResponse:
-    shape = "that satisfies the supplied JSON schema" if schema_json else "and nothing else"
     args = [
         client.executable,
         "--print",
-        "--safe-mode",
-        "--setting-sources",
-        "",
-        "--strict-mcp-config",
-        "--mcp-config",
-        '{"mcpServers":{}}',
-        "--disable-slash-commands",
-        "--tools",
-        "",
+        "--no-session-persistence",
         "--permission-mode",
         "dontAsk",
-        "--no-session-persistence",
+        "--tools",
+        "",
         "--output-format",
         "json",
-        "--system-prompt",
-        f"{system_instruction}\n\nReturn only one JSON object {shape}.",
+        "--json-schema",
+        json.dumps(CLI_JSON_SCHEMA, separators=(",", ":")),
         "--model",
         model_name,
     ]
-    if schema_json:
-        args.extend(["--json-schema", schema_json])
     if reasoning_effort:
         args.extend(["--effort", reasoning_effort])
     completed = _run_cli(args, prompt=prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
-
-    failed = f"claude CLI exited with code {completed.returncode}"
+    if completed.returncode != 0:
+        raise _cli_failure(
+            "claude", completed.stderr or completed.stdout, f"claude CLI exited with code {completed.returncode}"
+        )
     try:
         envelope = json.loads(completed.stdout)
-    except json.JSONDecodeError:
-        envelope = None
-    if not isinstance(envelope, dict):
-        if completed.returncode != 0:
-            raise _cli_failure("claude", completed.stderr.strip() or completed.stdout, failed)
-        raise RuntimeError("Claude CLI returned an invalid JSON envelope.")
-    usage = _claude_usage(envelope)
-    if envelope.get("is_error") or completed.returncode != 0:
-        reported = [envelope.get("subtype"), envelope.get("api_error_status"), completed.stderr.strip()]
-        if envelope.get("is_error"):
-            reported.append(envelope.get("result"))
-        raise _cli_failure("claude", " ".join(str(part) for part in reported if part), failed, usage)
-    if envelope.get("permission_denials"):
-        raise _with_usage(RuntimeError("Claude CLI asked for a tool, so the response is refused."), usage)
-    structured_output = envelope.get("structured_output")
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Claude CLI returned an invalid JSON envelope.") from exc
+    structured_output = envelope.get("structured_output") if isinstance(envelope, dict) else None
     if isinstance(structured_output, dict):
-        return CliResponse(output_text=json.dumps(structured_output, ensure_ascii=True), usage=usage)
-    result = envelope.get("result")
+        return CliResponse(output_text=json.dumps(structured_output, ensure_ascii=True))
+    result = envelope.get("result") if isinstance(envelope, dict) else None
     if isinstance(result, str):
-        return CliResponse(output_text=result.strip(), usage=usage)
-    raise _with_usage(RuntimeError("Claude CLI response did not contain structured output."), usage)
+        return CliResponse(output_text=result.strip())
+    raise RuntimeError("Claude CLI response did not contain structured output.")
 
 
 def _run_cli(

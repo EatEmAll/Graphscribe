@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, Callable, Protocol
 
@@ -15,18 +15,9 @@ from notebooklm_graph_pipe.runtime.llm_routing import (
     PromptRoleConfig,
     resolve_prompt_role,
 )
-from notebooklm_graph_pipe.runtime.llm_json_utils import (
-    CLI_CONCURRENCY,
-    SubscriptionCliClient,
-    build_single_prompt_clients,
-)
+from notebooklm_graph_pipe.runtime.llm_json_utils import build_single_prompt_clients
 from notebooklm_graph_pipe.runtime.model_adapters import RoutedJsonAdapter
-from notebooklm_graph_pipe.runtime.model_executor import (
-    ExecutionPolicy,
-    ModelExecutor,
-    ModelQuotaError,
-    ModelRequest,
-)
+from notebooklm_graph_pipe.runtime.model_executor import ExecutionPolicy, ModelExecutor, ModelRequest
 
 GRAPH_SCHEMA: dict[str, object] = {
     "type": "object",
@@ -176,6 +167,17 @@ class ExecutorGraphTransformer:
         return self.vocabulary.apply(graph, text) if self.vocabulary else graph
 
 
+class VocabularyOnlyTransformer:
+    """No model call: a parent links only the vocabulary concepts its text names."""
+
+    def __init__(self, vocabulary: EntityVocabulary | None = None):
+        self.vocabulary = vocabulary
+
+    async def transform(self, text: str, parent_id: str) -> Any:
+        graph = SimpleNamespace(nodes=[], relationships=[])
+        return self.vocabulary.apply(graph, text) if self.vocabulary else graph
+
+
 @dataclass
 class GraphExtractionWorker:
     store: Any
@@ -183,6 +185,8 @@ class GraphExtractionWorker:
     capacity_guard: Callable[[int, int], None] | None = None
     max_concurrency: int = 4
     vocabulary: EntityVocabulary | None = None
+    # No model extracted these parents; each records it, so a later run can find them.
+    model_skipped: bool = False
 
     @classmethod
     def from_routing_config(
@@ -202,17 +206,16 @@ class GraphExtractionWorker:
             default_client="openrouter_json",
             default_model="deepseek/deepseek-v4.1-flash",
         )
+        if role.client == "none":
+            return cls(
+                store,
+                VocabularyOnlyTransformer(vocabulary),
+                capacity_guard,
+                max_concurrency=max_concurrency,
+                vocabulary=vocabulary,
+                model_skipped=True,
+            )
         client = build_single_prompt_clients(role.client)[role.client]
-        # The timeout spans both attempts. Dense parents spend most of the output-token cap on
-        # thinking: deepseek-v4.1-flash calls took up to 441 seconds, and 6 of 54 in
-        # RatchetLab#572's rebuild reasoned to the cap and ended incomplete, so the budget leaves
-        # room for the retry after one such runaway call.
-        timeout_seconds = 900.0
-        if isinstance(client, SubscriptionCliClient):
-            # A CLI call has its own limit, so each of the two attempts gets half the budget, and
-            # parents beyond the CLI's call slots would spend their budget waiting for one.
-            client = replace(client, timeout_seconds=min(client.timeout_seconds, timeout_seconds / 2))
-            max_concurrency = min(max_concurrency, CLI_CONCURRENCY)
         executor = ModelExecutor(
             {GRAPH_EXTRACTION_ROLE: RoutedJsonAdapter(role, client)},
             {GRAPH_EXTRACTION_ROLE: GRAPH_EXTRACTION_ROLE},
@@ -220,7 +223,11 @@ class GraphExtractionWorker:
                 GRAPH_EXTRACTION_ROLE: ExecutionPolicy(
                     max_concurrency=max_concurrency,
                     max_attempts=2,
-                    timeout_seconds=timeout_seconds,
+                    # The timeout spans both attempts. Dense parents spend most of the output-token
+                    # cap on thinking: deepseek-v4.1-flash calls took up to 441 seconds, and 6 of 54
+                    # in RatchetLab#572's rebuild reasoned to the cap and ended incomplete, so the
+                    # budget leaves room for the retry after one such runaway call.
+                    timeout_seconds=900.0,
                 )
             },
             cache_path=cache_path,
@@ -250,6 +257,9 @@ class GraphExtractionWorker:
         """Re-extract active parents that mention the vocabulary but predate its fingerprint."""
         if self.vocabulary is None:
             raise ValueError("Vocabulary backfill requires an entity vocabulary.")
+        if self.model_skipped:
+            # A backfilled parent's graph is replaced, which here would drop its extracted links.
+            raise ValueError("Vocabulary backfill requires a graph extraction model.")
         parents = self.store.vocabulary_graph_parents(
             self.vocabulary.mention_pattern, self.vocabulary.fingerprint, limit
         )
@@ -264,6 +274,8 @@ class GraphExtractionWorker:
         semaphore = asyncio.Semaphore(self.max_concurrency)
         # Parents extracted with a vocabulary record its fingerprint so a backfill skips them.
         marker = {"vocabulary_fingerprint": self.vocabulary.fingerprint} if self.vocabulary else {}
+        if self.model_skipped:
+            marker["extraction_skipped"] = True
 
         async def process(parent: dict[str, Any]) -> str:
             async with semaphore:
@@ -279,8 +291,7 @@ class GraphExtractionWorker:
                         **marker,
                     )
                     return "completed"
-                except (GraphCapacityError, ModelQuotaError):
-                    # Both end the run: the paper must not be finalized around a missing parent.
+                except GraphCapacityError:
                     raise
                 except Exception as exc:
                     self.store.fail_parent_graph(
@@ -293,7 +304,7 @@ class GraphExtractionWorker:
         tasks = [asyncio.create_task(process(parent)) for parent in parents]
         try:
             outcomes = await asyncio.gather(*tasks)
-        except (GraphCapacityError, ModelQuotaError):
+        except GraphCapacityError:
             for task in tasks:
                 if not task.done():
                     task.cancel()
