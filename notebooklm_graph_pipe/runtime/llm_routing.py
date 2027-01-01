@@ -153,7 +153,9 @@ def resolve_prompt_role(
 ) -> PromptRoleConfig:
     config = load_routing_config(config_path)
     raw = _lookup_role(config, role) or {}
-    client = _normalize_client(raw.get("client", default_client), allowed=SINGLE_PROMPT_CLIENTS, role=role)
+    # "none" leaves a step without a model call, which only graph extraction supports.
+    allowed = SINGLE_PROMPT_CLIENTS | ({"none"} if role == GRAPH_EXTRACTION_ROLE else set())
+    client = _normalize_client(raw.get("client", default_client), allowed=allowed, role=role)
     model = str(raw.get("model", default_model)).strip()
     if not model:
         raise ValueError(f"Role '{role}' must define a non-empty model.")

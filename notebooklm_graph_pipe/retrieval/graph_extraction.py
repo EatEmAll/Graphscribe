@@ -167,6 +167,17 @@ class ExecutorGraphTransformer:
         return self.vocabulary.apply(graph, text) if self.vocabulary else graph
 
 
+class VocabularyOnlyTransformer:
+    """No model call: a parent links only the vocabulary concepts its text names."""
+
+    def __init__(self, vocabulary: EntityVocabulary | None = None):
+        self.vocabulary = vocabulary
+
+    async def transform(self, text: str, parent_id: str) -> Any:
+        graph = SimpleNamespace(nodes=[], relationships=[])
+        return self.vocabulary.apply(graph, text) if self.vocabulary else graph
+
+
 @dataclass
 class GraphExtractionWorker:
     store: Any
@@ -174,6 +185,8 @@ class GraphExtractionWorker:
     capacity_guard: Callable[[int, int], None] | None = None
     max_concurrency: int = 4
     vocabulary: EntityVocabulary | None = None
+    # No model extracted these parents; each records it, so a later run can find them.
+    model_skipped: bool = False
 
     @classmethod
     def from_routing_config(
@@ -193,6 +206,15 @@ class GraphExtractionWorker:
             default_client="openrouter_json",
             default_model="deepseek/deepseek-v4.1-flash",
         )
+        if role.client == "none":
+            return cls(
+                store,
+                VocabularyOnlyTransformer(vocabulary),
+                capacity_guard,
+                max_concurrency=max_concurrency,
+                vocabulary=vocabulary,
+                model_skipped=True,
+            )
         client = build_single_prompt_clients(role.client)[role.client]
         executor = ModelExecutor(
             {GRAPH_EXTRACTION_ROLE: RoutedJsonAdapter(role, client)},
@@ -235,6 +257,9 @@ class GraphExtractionWorker:
         """Re-extract active parents that mention the vocabulary but predate its fingerprint."""
         if self.vocabulary is None:
             raise ValueError("Vocabulary backfill requires an entity vocabulary.")
+        if self.model_skipped:
+            # A backfilled parent's graph is replaced, which here would drop its extracted links.
+            raise ValueError("Vocabulary backfill requires a graph extraction model.")
         parents = self.store.vocabulary_graph_parents(
             self.vocabulary.mention_pattern, self.vocabulary.fingerprint, limit
         )
@@ -249,6 +274,8 @@ class GraphExtractionWorker:
         semaphore = asyncio.Semaphore(self.max_concurrency)
         # Parents extracted with a vocabulary record its fingerprint so a backfill skips them.
         marker = {"vocabulary_fingerprint": self.vocabulary.fingerprint} if self.vocabulary else {}
+        if self.model_skipped:
+            marker["extraction_skipped"] = True
 
         async def process(parent: dict[str, Any]) -> str:
             async with semaphore:

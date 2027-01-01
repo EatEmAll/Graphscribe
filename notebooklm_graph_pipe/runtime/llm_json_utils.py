@@ -7,8 +7,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,7 +32,43 @@ CODEX_CLI_JSON_SCHEMA: dict[str, Any] = {
     "required": ["payload"],
     "additionalProperties": False,
 }
-DEFAULT_CLI_TIMEOUT_SECONDS = 120.0
+DEFAULT_CLI_TIMEOUT_SECONDS = 600.0
+# A subscription CLI reads untrusted source text, so only these variables reach it: no provider
+# key or database credential does.
+CLI_ENV_ALLOWLIST = (
+    "HOME", "PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+    "SYSTEMROOT", "SystemRoot", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATHEXT", "COMSPEC",
+)
+CLI_CONCURRENCY = 2
+_CLI_SLOTS = threading.BoundedSemaphore(CLI_CONCURRENCY)
+_CALL_LOG_LOCK = threading.Lock()
+# Codex tools and integrations that a call never needs. Code mode stays enabled, because without it
+# Codex offers a plain shell tool; what it can still reach is limited by the permission profile.
+CODEX_DISABLED_FEATURES = (
+    "shell_tool", "unified_exec", "view_image", "apps", "plugins", "hooks", "multi_agent", "browser_use",
+    "browser_use_external", "browser_use_full_cdp_access", "computer_use", "image_generation", "in_app_browser",
+    "skill_mcp_dependency_install", "tool_suggest", "goals", "sleep_tool",
+)
+# Deny by default: no host file beyond the platform's minimum, no write and no network.
+CODEX_PERMISSION_PROFILE = (
+    'permissions.graphscribe={filesystem={":minimal"="read"}, network={enabled=false}}'
+)
+CODEX_SETTINGS = (
+    'approval_policy="never"',
+    'shell_environment_policy.inherit="none"',
+    "project_doc_max_bytes=0",
+    "skills.include_instructions=false",
+    "skills.bundled.enabled=false",
+    "memories.generate_memories=false",
+    "mcp_servers={}",
+    'default_permissions="graphscribe"',
+    CODEX_PERMISSION_PROFILE,
+)
+# The events and item types of a call that only replied. Anything else refuses the response.
+CODEX_TURN_EVENTS = frozenset(
+    {"thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed"}
+)
+CODEX_ALLOWED_ITEMS = frozenset({"agent_message", "reasoning"})
 
 
 @dataclass(frozen=True)
@@ -73,6 +111,7 @@ def request_decisions(
 @dataclass(frozen=True)
 class CliResponse:
     output_text: str
+    usage: dict[str, Any] | None = None
 
 
 def extract_response_text(response: Any) -> str:
@@ -206,6 +245,8 @@ def generate_json_payload(
     last_error = "Invalid or empty JSON response"
     attempts = max(max_attempts, 1)
     for attempt in range(1, attempts + 1):
+        started = time.monotonic()
+        call = (client_name, model_name, reasoning_effort, started)
         try:
             response = _generate_structured_response(
                 client,
@@ -219,6 +260,7 @@ def generate_json_payload(
                 response_schema=response_schema,
             )
         except Exception as exc:
+            _log_call(*call, source=exc, error_type=type(exc).__name__)
             last_error = f"{type(exc).__name__}: {exc}"
             if attempt < attempts and (retry_on_exception is None or retry_on_exception(exc)):
                 if retry_sleep_seconds > 0:
@@ -227,6 +269,7 @@ def generate_json_payload(
             return None, f"Model request failed after retries: {last_error}"
 
         payload = parse_json_object(extract_response_text(response))
+        _log_call(*call, source=response, error_type=None if payload is not None else "InvalidJSON")
         if payload is not None:
             return payload, ""
 
@@ -234,6 +277,64 @@ def generate_json_payload(
             time.sleep(retry_sleep_seconds * attempt)
 
     return None, last_error
+
+
+def _token_usage(source: Any) -> dict[str, Any]:
+    """Token counts of one response or failed CLI call; input includes the cached part."""
+    usage = getattr(source, "usage", None)
+    if isinstance(usage, dict):
+        return usage
+    if usage is not None:
+        details = getattr(usage, "input_tokens_details", None)
+        return {
+            "input_tokens": getattr(usage, "input_tokens", None),
+            "cached_input_tokens": getattr(details, "cached_tokens", None),
+            "output_tokens": getattr(usage, "output_tokens", None),
+        }
+    gemini = getattr(source, "usage_metadata", None)
+    if gemini is None:
+        return {}
+    output = (getattr(gemini, "candidates_token_count", None) or 0) + (
+        getattr(gemini, "thoughts_token_count", None) or 0
+    )
+    return {
+        "input_tokens": getattr(gemini, "prompt_token_count", None),
+        "cached_input_tokens": getattr(gemini, "cached_content_token_count", None),
+        "output_tokens": output,
+    }
+
+
+def _log_call(
+    client_name: str,
+    model_name: str,
+    reasoning_effort: str | None,
+    started: float,
+    *,
+    source: Any,
+    error_type: str | None,
+) -> None:
+    """Append one call to LLM_CALL_LOG: who answered and what it cost, never prompt or answer text."""
+    path = os.environ.get("LLM_CALL_LOG")
+    if not path:
+        return
+    record = {
+        "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "client": client_name,
+        "model": model_name,
+        "effort": reasoning_effort,
+        "ok": error_type is None,
+        "error_type": error_type,
+        "seconds": round(time.monotonic() - started, 3),
+        "input_tokens": None,
+        "cached_input_tokens": None,
+        "output_tokens": None,
+        **_token_usage(source),
+    }
+    target = Path(path)
+    with _CALL_LOG_LOCK:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 def build_openai_compatible_client(*, api_key: str, base_url: str | None = None) -> OpenAI:
@@ -374,82 +475,155 @@ def _generate_cli_response(
             "Return only one object matching the supplied schema. Serialize the requested JSON object "
             "as a JSON string in the payload field."
         )
-        schema = CODEX_CLI_JSON_SCHEMA
     else:
         response_instruction = "Return only one JSON object that satisfies the supplied JSON schema."
-        schema = CLI_JSON_SCHEMA
     combined_prompt = f"{system_instruction.strip()}\n\n{response_instruction}\n\n{prompt.strip()}"
-    schema_json = json.dumps(schema, separators=(",", ":"))
-
+    run = _generate_codex_response if client.name == "codex" else _generate_claude_response
     with tempfile.TemporaryDirectory(prefix=f"llm-{client.name}-") as temp_dir:
-        temp_path = Path(temp_dir)
-        if client.name == "codex":
-            schema_path = temp_path / "output-schema.json"
-            output_path = temp_path / "response.json"
-            schema_path.write_text(schema_json, encoding="utf-8")
-            args = [
-                client.executable,
-                "--ask-for-approval",
-                "never",
-                "--sandbox",
-                "read-only",
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--color",
-                "never",
-                "--output-schema",
-                str(schema_path),
-                "--output-last-message",
-                str(output_path),
-                "--model",
-                model_name,
-            ]
-            if reasoning_effort:
-                args.extend(["--config", f'model_reasoning_effort="{reasoning_effort}"'])
-            args.append("-")
-            _run_cli(args, prompt=combined_prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
-            if not output_path.exists():
-                raise RuntimeError("Codex CLI did not write its final response.")
-            output_text = output_path.read_text(encoding="utf-8").strip()
-            try:
-                envelope = json.loads(output_text)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError("Codex CLI returned an invalid JSON envelope.") from exc
-            payload = envelope.get("payload") if isinstance(envelope, dict) else None
-            if not isinstance(payload, str):
-                raise RuntimeError("Codex CLI response did not contain a JSON payload string.")
-            return CliResponse(output_text=payload.strip())
+        return run(
+            client,
+            Path(temp_dir),
+            model_name=model_name,
+            prompt=combined_prompt,
+            reasoning_effort=reasoning_effort,
+        )
 
-        args = [
-            client.executable,
-            "--print",
-            "--no-session-persistence",
-            "--permission-mode",
-            "dontAsk",
-            "--tools",
-            "",
-            "--output-format",
-            "json",
-            "--json-schema",
-            schema_json,
-            "--model",
-            model_name,
-        ]
-        if reasoning_effort:
-            args.extend(["--effort", reasoning_effort])
-        completed = _run_cli(args, prompt=combined_prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
+
+def _with_usage(error: Exception, usage: dict[str, Any] | None) -> Exception:
+    """Keep the tokens a failed call spent, so the call log records them."""
+    error.usage = usage
+    return error
+
+
+def _generate_codex_response(
+    client: SubscriptionCliClient,
+    temp_path: Path,
+    *,
+    model_name: str,
+    prompt: str,
+    reasoning_effort: str | None,
+) -> CliResponse:
+    codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    for name in ("AGENTS.md", "AGENTS.override.md", ".env"):
+        # Codex adds the instruction files to every call and loads .env into its own environment,
+        # restoring variables the allowlist removed. No option turns either off.
+        if (codex_home / name).exists():
+            raise RuntimeError(f"Codex CLI home holds {name}; set CODEX_HOME to a directory without it.")
+    schema_path = temp_path / "output-schema.json"
+    output_path = temp_path / "response.json"
+    schema_path.write_text(json.dumps(CODEX_CLI_JSON_SCHEMA, separators=(",", ":")), encoding="utf-8")
+    args = [
+        client.executable,
+        "exec",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--strict-config",
+        "--no-read-memories",
+        "--no-subagents",
+        "--web-search",
+        "disabled",
+        "--color",
+        "never",
+        "--json",
+    ]
+    for feature in CODEX_DISABLED_FEATURES:
+        args.extend(["--disable", feature])
+    settings = list(CODEX_SETTINGS)
+    if reasoning_effort:
+        settings.append(f'model_reasoning_effort="{reasoning_effort}"')
+    for setting in settings:
+        args.extend(["-c", setting])
+    args.extend([
+        "--output-schema", str(schema_path), "--output-last-message", str(output_path), "--model", model_name, "-",
+    ])
+    completed = _run_cli(args, prompt=prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
+
+    events = []
+    for line in completed.stdout.splitlines():
+        if not line.strip():
+            continue
         try:
-            envelope = json.loads(completed.stdout)
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("Claude CLI returned an invalid JSON envelope.") from exc
-        structured_output = envelope.get("structured_output") if isinstance(envelope, dict) else None
-        if isinstance(structured_output, dict):
-            return CliResponse(output_text=json.dumps(structured_output, ensure_ascii=True))
-        result = envelope.get("result") if isinstance(envelope, dict) else None
-        if isinstance(result, str):
-            return CliResponse(output_text=result.strip())
-        raise RuntimeError("Claude CLI response did not contain structured output.")
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            event = None
+        events.append(event if isinstance(event, dict) else {})
+    usage = None
+    for event in events:
+        if event.get("type") == "turn.completed" and isinstance(event.get("usage"), dict):
+            usage = {
+                name: event["usage"].get(name)
+                for name in ("input_tokens", "cached_input_tokens", "output_tokens")
+            }
+    # Accept only a whole turn that holds the reply: anything more is a tool at work or a notice
+    # such as a model substitution, and a stream cut short proves neither.
+    kinds = [str(event.get("type")) for event in events]
+    items = [str((event.get("item") or {}).get("type")) for event in events
+             if str(event.get("type")).startswith("item.")]
+    refused = sorted((set(kinds) - CODEX_TURN_EVENTS) | (set(items) - CODEX_ALLOWED_ITEMS))
+    if refused:
+        raise _with_usage(
+            RuntimeError(f"Codex CLI reported {', '.join(refused)} besides a reply, so the response is refused."),
+            usage,
+        )
+    if (
+        "turn.started" not in kinds
+        or kinds.count("turn.completed") != 1
+        or "agent_message" not in items
+        or usage is None
+        or not all(isinstance(usage[name], int) for name in ("input_tokens", "output_tokens"))
+    ):
+        raise _with_usage(RuntimeError("Codex CLI returned an incomplete event stream."), usage)
+    if not output_path.exists():
+        raise _with_usage(RuntimeError("Codex CLI did not write its final response."), usage)
+    try:
+        envelope = json.loads(output_path.read_text(encoding="utf-8").strip())
+    except json.JSONDecodeError as exc:
+        raise _with_usage(RuntimeError("Codex CLI returned an invalid JSON envelope."), usage) from exc
+    payload = envelope.get("payload") if isinstance(envelope, dict) else None
+    if not isinstance(payload, str):
+        raise _with_usage(RuntimeError("Codex CLI response did not contain a JSON payload string."), usage)
+    return CliResponse(output_text=payload.strip(), usage=usage)
+
+
+def _generate_claude_response(
+    client: SubscriptionCliClient,
+    temp_path: Path,
+    *,
+    model_name: str,
+    prompt: str,
+    reasoning_effort: str | None,
+) -> CliResponse:
+    args = [
+        client.executable,
+        "--print",
+        "--no-session-persistence",
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        "",
+        "--output-format",
+        "json",
+        "--json-schema",
+        json.dumps(CLI_JSON_SCHEMA, separators=(",", ":")),
+        "--model",
+        model_name,
+    ]
+    if reasoning_effort:
+        args.extend(["--effort", reasoning_effort])
+    completed = _run_cli(args, prompt=prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
+    try:
+        envelope = json.loads(completed.stdout)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Claude CLI returned an invalid JSON envelope.") from exc
+    structured_output = envelope.get("structured_output") if isinstance(envelope, dict) else None
+    if isinstance(structured_output, dict):
+        return CliResponse(output_text=json.dumps(structured_output, ensure_ascii=True))
+    result = envelope.get("result") if isinstance(envelope, dict) else None
+    if isinstance(result, str):
+        return CliResponse(output_text=result.strip())
+    raise RuntimeError("Claude CLI response did not contain structured output.")
 
 
 def _run_cli(
@@ -459,25 +633,28 @@ def _run_cli(
     cwd: Path,
     timeout_seconds: float,
 ) -> subprocess.CompletedProcess[str]:
-    try:
-        completed = subprocess.run(
-            args,
-            input=prompt,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-            shell=False,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise TimeoutError(f"{Path(args[0]).stem} CLI timed out after {timeout_seconds:g} seconds.") from exc
+    env = {name: os.environ[name] for name in CLI_ENV_ALLOWLIST if name in os.environ}
+    with _CLI_SLOTS:
+        try:
+            completed = subprocess.run(
+                args,
+                input=prompt,
+                cwd=cwd,
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"{Path(args[0]).stem} CLI timed out after {timeout_seconds:g} seconds.") from exc
     if completed.returncode != 0:
-        details = (completed.stderr or completed.stdout).strip()
-        if len(details) > 500:
-            details = details[-500:]
+        # Codex reports the reason in its stdout events and Claude often on stdout, so keep both.
+        streams = (completed.stderr, completed.stdout)
+        details = "\n".join(stream.strip() for stream in streams if stream.strip())[-500:]
         suffix = f": {details}" if details else ""
         raise RuntimeError(f"{Path(args[0]).stem} CLI exited with code {completed.returncode}{suffix}")
     return completed

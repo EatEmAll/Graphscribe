@@ -898,6 +898,7 @@ class Neo4jCorpusStore:
         revision_id: str | None = None,
         extraction_state: str = "VERIFIED",
         vocabulary_fingerprint: str | None = None,
+        extraction_skipped: bool = False,
     ) -> None:
         if extraction_state not in {"VERIFIED", "PROVISIONAL"}:
             raise ValueError("extraction_state must be VERIFIED or PROVISIONAL.")
@@ -1028,10 +1029,13 @@ class Neo4jCorpusStore:
                 "SET parent.graph_status = CASE WHEN $extraction_state = 'PROVISIONAL' "
                 "THEN 'PROVISIONAL' ELSE 'COMPLETED' END, parent.graph_error = null, "
                 "parent.graph_extraction_state = $extraction_state, "
-                "parent.graph_vocabulary_fingerprint = $vocabulary_fingerprint",
+                "parent.graph_vocabulary_fingerprint = $vocabulary_fingerprint, "
+                # Null removes the property, so a later model extraction clears the mark.
+                "parent.graph_extraction_skipped = $extraction_skipped",
                 parent_id=parent_id,
                 extraction_state=extraction_state,
                 vocabulary_fingerprint=vocabulary_fingerprint,
+                extraction_skipped=True if extraction_skipped else None,
             ).consume()
 
     def vocabulary_graph_parents(
