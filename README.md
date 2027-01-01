@@ -50,20 +50,16 @@ The default local graph-build embedding is `sentence-transformer` with `all-Mini
 
 | Provider or runtime | Env variables | When required | Python dependency |
 |---------------------|---------------|---------------|-------------------|
-| `genai` / `gemini` | `GOOGLE_API_KEY` | Whenever `scripts/postprocess_graph.py` or the default consolidation flow uses Google-backed prompt / judge / embedding roles, or whenever `--llm-routing-config` selects Google-backed roles | `google-genai`, `langchain-google-vertexai` |
+| `genai` / `gemini` | `GOOGLE_API_KEY` | Whenever `scripts/postprocess_graph.py` uses Google embeddings, or `--llm-routing-config` selects Google-backed roles | `google-genai`, `langchain-google-vertexai` |
 | `openai` | `OPENAI_API_KEY` | Whenever the routing config selects OpenAI for embeddings or single-prompt roles | `openai`, `langchain-openai` |
-| `openrouter` | `OPENROUTER_API_KEY` | Whenever the routing config selects OpenRouter for embeddings or single-prompt roles | `openai`, `langchain-openai` |
-| `openrouter_json` | `OPENROUTER_API_KEY` | OpenRouter single-prompt roles that request JSON output (the role's schema, else JSON mode) from providers that do not collect request data; the default graph extractor, `deepseek/deepseek-v4.1-flash`, and the default staged-evaluation (`:measure`) judge, `openai/gpt-6-luna` | `openai` |
-| `openrouter_decisions` | `OPENROUTER_API_KEY` | OpenRouter decision models on the alpha Decisions API, routed only to providers that neither collect nor retain request data; the default Tier 2 primary and Tier 3 judge, `typesafe/jev-1.13` | `httpx` |
 | `codex` | ChatGPT subscription login (`codex login`) | Subscription-backed single-prompt roles; the CLI is invoked without user settings or web search, under a deny-by-default permission profile, and only a turn that just replied is accepted. The Codex home (`CODEX_HOME`) must hold no `AGENTS.md`, `AGENTS.override.md` or `.env` | Codex CLI |
 | `claude` | Claude subscription login (`claude auth login`) | Subscription-backed single-prompt roles; the CLI is invoked non-interactively with tools disabled and structured JSON output | Claude Code CLI |
+| `command` | What the program needs | `single_prompt.evaluation_judge` only: `{"client": "command", "command": ["/path/to/judge", ...]}`. See [Evaluation judge](docs/LOCAL_CORPUS_RAG.md#evaluation-judge) | None |
 | `sentence-transformer` | None | Default local graph-build embeddings, or whenever local embeddings are selected explicitly | `sentence-transformers`, `langchain-huggingface` |
 
-`{"client": "none"}` for `single_prompt.graph_extraction` skips model extraction: sections link only the entity vocabulary's concepts and their `ParentChunk` nodes carry `graph_extraction_skipped`. Set `LLM_CALL_LOG` to a file to record each model call's client, model, effort and token use.
+Graph extraction has no default model: set `single_prompt.graph_extraction` in the routing config. `{"client": "none"}` skips model extraction: sections link only the entity vocabulary's concepts and their `ParentChunk` nodes carry `graph_extraction_skipped`. The evaluation judge defaults to `gpt-6-luna` at medium effort through `codex`. Set `LLM_CALL_LOG` to a file to record each model call's client, model, effort and token use.
 
-Without `--llm-routing-config`, Tier 2 classifies with the OpenRouter decision model `typesafe/jev-1.13` (client `openrouter_decisions`: one choice question over the label catalog on the alpha Decisions API, sent only to providers that neither collect nor retain request data), and taxonomy uses `minimax/minimax-m3` through OpenRouter for its primary prompt role. Tier 3 judges each alias candidate once with the same decision model (one yes/no question over the normalized pair) and merges only when its ALIAS probability is at least `TIER3_ALIAS_THRESHOLD` (0.65, calibrated for `typesafe/jev-1.13`; another judge needs its own threshold). It never merges names that differ only in digits, such as `AR(1)` and `AR(2)`, and reports each refused pair in `digit_guard_blocked`. Tier 3 has no second-stage judge. A prompt-model Tier 3 judge asks for JSON with a 2,048-token output cap, so a reasoning model has room to answer. Tier 2 escalates to subscription-authenticated `gpt-5.6-luna` through Codex at low reasoning effort. Taxonomy's secondary role remains `gemini-3.1-pro-preview`, and Tier 3 embeddings use `gemini-embedding-2`, which takes its task in the prompt rather than through `task_type`, so default consolidation requires `OPENROUTER_API_KEY`, `GOOGLE_API_KEY`, and an authenticated Codex CLI. Set `reasoning_effort` to `low`, `medium`, `high`, or `xhigh` on a Codex single-prompt role; Claude supports `low`, `medium`, or `high`.
-
-Supported agent runtimes for review or taxonomy-tail steps are `codex`, `claude`, and `opencode`. Without a routing config, consolidation defaults to `codex`.
+Set `reasoning_effort` to `low`, `medium`, `high`, or `xhigh` on a Codex single-prompt role; Claude supports `low`, `medium`, or `high`.
 
 The bundled `neo4j-corpus-deep-research` workflow is packaged for `.claude`, `.opencode`, and `.codex`. It alternates cited local corpus retrieval with Neo4j neighborhood expansion, keeps only source-verifiable branches, and stops when additional loops stop adding signal.
 
@@ -100,7 +96,7 @@ In practice, that workflow queries the local corpus for an initial cited answer,
 
 - `vendor/llm-graph-builder/`: upstream `neo4j-labs/llm-graph-builder` submodule
 - `src/`: local backend overlay modules that override selected upstream behavior
-- `scripts/`: sync, graph build, post-processing, evaluation, and consolidation entrypoints
+- `scripts/`: sync, graph build, post-processing, evaluation, and duplicate-name consolidation entrypoints
 - `tests/`: regression coverage for orchestration and overlay behavior
 - `.claude/`, `.opencode/`, `.codex/`: bundled agent and skill definitions
 

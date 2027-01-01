@@ -22,7 +22,7 @@ def test_resolve_graph_build_embedding_uses_role_config(tmp_path: Path) -> None:
         {
             "embeddings": {
                 "graph_build": {
-                    "client": "openrouter",
+                    "client": "openai",
                     "model": "text-embedding-3-large",
                     "dimension": 1024,
                 }
@@ -38,7 +38,7 @@ def test_resolve_graph_build_embedding_uses_role_config(tmp_path: Path) -> None:
         default_model="all-MiniLM-L6-v2",
     )
 
-    assert resolved.client == "openrouter"
+    assert resolved.client == "openai"
     assert resolved.model == "text-embedding-3-large"
     assert resolved.dimension == 1024
 
@@ -59,13 +59,13 @@ def test_resolve_graph_build_embedding_merges_partial_cli_override_and_clears_di
 
     resolved = routing.resolve_graph_build_embedding(
         config_path=config_path,
-        embedding_provider="openrouter",
+        embedding_provider="genai",
         embedding_model=None,
         default_provider="sentence-transformer",
         default_model="all-MiniLM-L6-v2",
     )
 
-    assert resolved.client == "openrouter"
+    assert resolved.client == "genai"
     assert resolved.model == "text-embedding-3-small"
     assert resolved.dimension is None
 
@@ -103,7 +103,7 @@ def test_resolve_prompt_role_rejects_unknown_client(tmp_path: Path) -> None:
         tmp_path,
         {
             "single_prompt": {
-                "tier2_primary": {
+                "answer": {
                     "client": "anthropic",
                     "model": "bad",
                 }
@@ -114,7 +114,7 @@ def test_resolve_prompt_role_rejects_unknown_client(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="unsupported client"):
         routing.resolve_prompt_role(
             config_path,
-            routing.TIER2_PRIMARY_ROLE,
+            routing.ANSWER_ROLE,
             default_client="genai",
             default_model="gemini-3.1-flash-lite-preview",
         )
@@ -125,7 +125,7 @@ def test_resolve_prompt_role_accepts_subscription_client_effort(tmp_path: Path) 
         tmp_path,
         {
             "single_prompt": {
-                "tier2_secondary": {
+                "answer": {
                     "client": "codex",
                     "model": "gpt-5.6-luna",
                     "reasoning_effort": "medium",
@@ -136,7 +136,7 @@ def test_resolve_prompt_role_accepts_subscription_client_effort(tmp_path: Path) 
 
     resolved = routing.resolve_prompt_role(
         config_path,
-        routing.TIER2_SECONDARY_ROLE,
+        routing.ANSWER_ROLE,
         default_client="genai",
         default_model="gemini-3-flash-preview",
     )
@@ -153,9 +153,9 @@ def test_resolve_prompt_role_rejects_effort_for_api_client(tmp_path: Path) -> No
         tmp_path,
         {
             "single_prompt": {
-                "tier2_primary": {
-                    "client": "openrouter",
-                    "model": "minimax/minimax-m3",
+                "answer": {
+                    "client": "openai",
+                    "model": "gpt-6-luna",
                     "reasoning_effort": "low",
                 }
             }
@@ -165,34 +165,10 @@ def test_resolve_prompt_role_rejects_effort_for_api_client(tmp_path: Path) -> No
     with pytest.raises(ValueError, match="subscription CLI"):
         routing.resolve_prompt_role(
             config_path,
-            routing.TIER2_PRIMARY_ROLE,
+            routing.ANSWER_ROLE,
             default_client="genai",
             default_model="gemini-3.1-flash-lite-preview",
         )
-
-
-def test_load_embedding_model_openrouter_honors_dimension_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    captured: dict[str, object] = {}
-
-    class FakeEmbeddings:
-        def __init__(self, **kwargs):
-            captured.update(kwargs)
-
-    monkeypatch.setenv("OPENROUTER_API_KEY", "secret")
-    monkeypatch.setattr(common_fn, "OpenAIEmbeddings", FakeEmbeddings)
-    monkeypatch.setattr(common_fn, "_detect_embedding_dimension", lambda embeddings: 9999)
-
-    embeddings, dimension = common_fn.load_embedding_model(
-        "openrouter",
-        "text-embedding-3-large",
-        embedding_dimension_override=1024,
-    )
-
-    assert isinstance(embeddings, FakeEmbeddings)
-    assert captured["model"] == "text-embedding-3-large"
-    assert captured["dimensions"] == 1024
-    assert captured["base_url"] == "https://openrouter.ai/api/v1"
-    assert dimension == 1024
 
 
 def test_sentence_transformer_model_path_is_repo_anchored(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -213,32 +189,29 @@ def test_sentence_transformer_model_path_is_repo_anchored(monkeypatch: pytest.Mo
     assert captured["model_path"] == str(LOCAL_MODEL_DIR)
 
 
-def test_resolve_agent_role_accepts_args_and_env(tmp_path: Path) -> None:
+def test_only_the_evaluation_judge_can_be_a_command(tmp_path: Path) -> None:
     config_path = _write_config(
         tmp_path,
         {
-            "agents": {
-                "review": {
-                    "client": "claude",
-                    "model": "claude-haiku-4-5",
-                    "executable": "claude",
-                    "args": ["--mcp-config", "C:\\temp\\mcp.json", "--strict-mcp-config"],
-                    "env": {"XDG_CONFIG_HOME": "C:\\temp\\xdg"},
-                }
+            "single_prompt": {
+                "evaluation_judge": {"client": "command", "command": ["/opt/judge", "--fixed"]},
+                "answer": {"client": "command", "command": ["/opt/judge"]},
             }
         },
     )
 
-    resolved = routing.resolve_agent_role(
-        config_path,
-        routing.AGENT_REVIEW_ROLE,
-        default_client="codex",
-        default_model=None,
-        default_executable="codex",
+    judge = routing.resolve_prompt_role(config_path, routing.EVALUATION_JUDGE_ROLE, default_client="codex")
+
+    assert judge == routing.PromptRoleConfig("command", "command", command=("/opt/judge", "--fixed"))
+    with pytest.raises(ValueError, match="unsupported client"):
+        routing.resolve_prompt_role(config_path, routing.ANSWER_ROLE, default_client="genai", default_model="m")
+
+
+@pytest.mark.parametrize("command", [None, [], "judge --fixed", ["judge", ""]])
+def test_a_command_judge_needs_an_argument_list(tmp_path: Path, command: object) -> None:
+    config_path = _write_config(
+        tmp_path, {"single_prompt": {"evaluation_judge": {"client": "command", "command": command}}}
     )
 
-    assert resolved.client == "claude"
-    assert resolved.model == "claude-haiku-4-5"
-    assert resolved.executable == "claude"
-    assert resolved.args == ("--mcp-config", "C:\\temp\\mcp.json", "--strict-mcp-config")
-    assert resolved.env == {"XDG_CONFIG_HOME": "C:\\temp\\xdg"}
+    with pytest.raises(ValueError, match="JSON array of strings"):
+        routing.resolve_prompt_role(config_path, routing.EVALUATION_JUDGE_ROLE, default_client="codex")

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from notebooklm_graph_pipe.runtime.llm_routing import PromptRoleConfig
 from scripts.run_corpus_evaluation import (
     EvaluationModel,
@@ -91,12 +93,40 @@ def test_evaluation_model_validates_judge_scores() -> None:
     assert result["citation_validity"] == 1.0
 
 
-def test_evaluation_judge_defaults_to_gpt_6_luna_through_openrouter_json(monkeypatch) -> None:
+def test_evaluation_judge_defaults_to_gpt_6_luna_through_codex(monkeypatch) -> None:
     monkeypatch.setenv("GOOGLE_API_KEY", "test-google")
-    monkeypatch.setenv("OPENROUTER_API_KEY", "test-openrouter")
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
 
     model = EvaluationModel.from_routing_config(None)
 
-    assert model.judge_role == PromptRoleConfig("openrouter_json", "openai/gpt-6-luna")
+    assert model.judge_role == PromptRoleConfig("codex", "gpt-6-luna", "medium")
     assert model.question_role == PromptRoleConfig("genai", "gemini-2.5-flash")
-    assert set(model.clients) == {"genai", "openrouter_json"}
+    assert set(model.clients) == {"genai", "codex"}
+    assert model.judge_identity() == {"provider": "codex", "model": "gpt-6-luna", "effort": "medium"}
+
+
+def test_evaluation_model_takes_its_judge_from_a_command(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-google")
+    config = tmp_path / "routing.json"
+    config.write_text(
+        '{"single_prompt": {"evaluation_judge": {"client": "command", "command": ["/opt/judge"]}}}', encoding="utf-8"
+    )
+
+    model = EvaluationModel.from_routing_config(str(config))
+
+    assert model.clients["command"].command == ("/opt/judge",)
+    assert model.judge_identity() is None
+    previous = {"provider": "codex", "model": "gpt-6-luna", "effort": "medium"}
+    model.resume_judge(previous)
+    assert model.judge_identity() == previous
+
+
+def test_evaluation_model_refuses_a_checkpoint_of_another_judge() -> None:
+    model = EvaluationModel(
+        PromptRoleConfig("genai", "questions"), PromptRoleConfig("genai", "judge"), {"genai": object()}
+    )
+
+    model.resume_judge(None)
+    model.resume_judge({"provider": "genai", "model": "judge", "effort": None})
+    with pytest.raises(ValueError, match="route the same judge"):
+        model.resume_judge({"provider": "codex", "model": "gpt-6-luna", "effort": "medium"})

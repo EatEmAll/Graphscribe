@@ -101,13 +101,13 @@ def test_extract_passes_embedding_provider_and_model_to_processing(monkeypatch, 
     result = api.extract(
         "paper.txt",
         "google_flash",
-        embedding_provider="openrouter",
+        embedding_provider="openai",
         embedding_model="text-embedding-3-small",
     )
 
     assert result["status"] == "Success"
     params = captured["params"]
-    assert params.embedding_provider == "openrouter"
+    assert params.embedding_provider == "openai"
     assert params.embedding_model == "text-embedding-3-small"
 
 
@@ -167,7 +167,7 @@ def test_phase_upload_and_extract_propagates_retry_condition(tmp_path: Path) -> 
         api,
         tmp_path,
         "google_flash",
-        "openrouter",
+        "openai",
         "text-embedding-3-small",
         min_file_size=1,
         parallel=1,
@@ -182,7 +182,7 @@ def test_phase_upload_and_extract_propagates_retry_condition(tmp_path: Path) -> 
         {
             "file_name": "paper.txt",
             "model": "google_flash",
-            "embedding_provider": "openrouter",
+            "embedding_provider": "openai",
             "embedding_model": "text-embedding-3-small",
             "retry_condition": sng.RETRY_CONDITION,
             "token_chunk_size": 2000,

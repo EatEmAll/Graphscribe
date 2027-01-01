@@ -15,7 +15,7 @@ Read [references/workflow.md](references/workflow.md) before taking any mutating
 4. Add only explicitly named files or YouTube URLs with `scripts/update_compact_corpus.py`. Resolve exact ledger identity before embedding and preserve the emitted new and previous revision IDs.
 5. Run `scripts/process_graph_queue.py` until every new revision is graph-ready.
 6. Validate the new revision before consolidation. Roll back to the previous revision if the corpus gate fails.
-7. Run `scripts/consolidation/consolidate_delta.py` without `--execute`. Review the proposed changes.
+7. Run `scripts/consolidation/consolidate_delta.py` without `--execute`. It merges lemmatized duplicate names and calls no model. Review the proposed changes.
 8. Export an on-demand Aura snapshot, then execute the same delta with `--backup-file` only when the dry run is acceptable.
 9. Repeat quality and capacity gates. Accept and garbage-collect only after they pass.
 

@@ -147,18 +147,9 @@ Write-Log ("status_before_postprocess={0}" -f ($statusBeforePostprocess | Conver
 if ([int]$statusBeforePostprocess.remaining_ge10 -eq 0) {
     $postLabel = "quant_rnd_postprocess_{0}" -f (Get-Date -Format "yyyyMMdd_HHmmss")
     $postCode = Invoke-BuildPass -Label $postLabel -MinFileSize 1 -SkipUpload -SkipExtract
-    if ($postCode -eq 0) {
-        $consolidationLog = Join-Path $runsDir ("quant_rnd_consolidation_{0}.log" -f (Get-Date -Format "yyyyMMdd_HHmmss"))
-        Write-Log "starting consolidation"
-        Set-Location $repoRoot
-        & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\run_consolidation.ps1" -InstallDeps 2>&1 |
-            Tee-Object -FilePath $consolidationLog -Append
-        Write-Log "finished consolidation exit_code=$LASTEXITCODE log=$consolidationLog"
-    } else {
-        Write-Log "postprocess-only pass failed; consolidation skipped"
-    }
+    Write-Log "finished postprocess-only pass exit_code=$postCode"
 } else {
-    Write-Log "non-tiny sources still incomplete after retries; consolidation skipped"
+    Write-Log "non-tiny sources still incomplete after retries; postprocess skipped"
 }
 
 $finalStatus = Get-GraphStatus

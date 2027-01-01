@@ -81,7 +81,7 @@ Vector and full-text retrieval becomes active before graph extraction completes.
   --limit 100
 ```
 
-Without a routing file, extraction uses `deepseek/deepseek-v4.1-flash` through the `openrouter_json` client, which sends the graph schema as `json_schema` and routes only to providers that do not collect request data, so it requires `OPENROUTER_API_KEY`. The routing file may configure `single_prompt.graph_extraction` and `single_prompt.answer`. Supported clients are `genai`, `openai`, `openrouter`, and `openrouter_json`; set only the API key selected by those roles.
+Graph extraction has no default model, so the routing file must configure `single_prompt.graph_extraction`: a model through `genai` or `openai` (set the API key it selects) or a `codex` or `claude` subscription CLI, or `{"client": "none"}` to link only the entity vocabulary's concepts. It may also configure `single_prompt.answer`.
 
 An extracted entity is labelled by its type, except that a type naming a corpus-schema label (`Document`, `Claim`, `Chunk`, `ParentChunk`, `Corpus`, `Community`, and the rest) is kept in `entity_type` and labelled `Entity`. A node named by its parent chunk's own id is dropped with its relationships. Entities written before this rule can be relabelled the same way with `scripts/repair_schema_entity_labels.py --manifest-path <manifest>`. Without flags it only prints the plan. `--apply --journal <path> --confirm-target "<neo4j-uri>|<database>"` relabels every such entity in one transaction and records each one's before and after state in the journal. `--revert` with the same journal restores the before state. Both refuse while the corpus sync lock is held and change only entities still in the state the journal expects.
 
@@ -110,7 +110,7 @@ Typed source-package ingestion uses the separate write token (`--write-token-pat
 
 - `POST /v1/corpora/{key}/ingestions` stages a package. Staging embeds the parents and extracts the graph of that revision only, with the capacity-headroom guard; the revision stays invisible to active search.
 - `GET /v1/ingestions/{id}` and `GET /v1/ingestions/{id}/evaluation-context` report status and the measured graph, canary, and capacity metrics.
-- `POST /v1/ingestions/{id}:measure` takes up to 20 fixed questions, answers each in `hybrid` and `graph_hybrid` on the active corpus and on a read-only preview in which the staged revision replaces its document's active one, judges both with each cited context in full, and returns `baseline_quality_ratio`, `effective_citation_ratio`, and `unsupported_claim_delta` plus per-question scores. Identical answers reuse one judgment. The full report is kept beside the ingestion record.
+- `POST /v1/ingestions/{id}:measure` takes up to 20 fixed questions, answers each in `hybrid` and `graph_hybrid` on the active corpus and on a read-only preview in which the staged revision replaces its document's active one, judges both with each cited context in full by one [evaluation judge](#evaluation-judge), and returns `baseline_quality_ratio`, `effective_citation_ratio`, and `unsupported_claim_delta` plus per-question scores. Identical answers reuse one judgment. The response, the report and the record name the judge. The full report is kept beside the ingestion record.
 - `POST /v1/ingestions/{id}:evaluate` gates those metrics; `:accept` activates a passing revision atomically.
 - `POST /v1/ingestions/{id}:rollback` retires a pre-acceptance revision and removes a `Document` left with no revision. Repeating it on a rolled-back ingestion reruns only that cleanup.
 
@@ -145,6 +145,16 @@ Compare vector/full-text retrieval against graph-enhanced retrieval with a fixed
 ```
 
 The evaluator records both answers, deterministic citation-validity metrics, a four-factor judge, unsupported-claim counts, and condition winners. Omit `--questions-file` to generate eight primary and two reserve questions from retrieved corpus evidence. A supplied question file contains either a JSON list or `{ "questions": [...] }` with `text`, optional `question_id`, and optional `reserve`.
+
+### Evaluation judge
+
+`single_prompt.evaluation_judge` defaults to `gpt-6-luna` at medium effort through the `codex` client. The `command` client hands each judgment to an external program, so a deployment can choose the judge and contain it:
+
+```json
+{"single_prompt": {"evaluation_judge": {"client": "command", "command": ["/path/to/judge"]}}}
+```
+
+The program reads one JSON object on stdin with `system_instruction`, `prompt` and `judge`, which is `null` until a judge has answered. It writes one JSON object on stdout with `judge` (`provider`, `model`, `effort`), `text` (the judge's reply) and `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`). Without a usable answer it exits nonzero and gives `error` instead of `text`. After the first answer every request of the same measurement names that judge, and the program answers with it or fails, so one paper's two sides are never judged by different judges. The program inherits the caller's environment and is responsible for what reaches the model it runs. `LLM_CLI_TIMEOUT_SECONDS` bounds each run.
 
 ## Updates, failure handling, and deletion
 

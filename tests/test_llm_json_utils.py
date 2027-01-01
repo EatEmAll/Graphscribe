@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -356,68 +357,74 @@ def test_routed_adapter_constrains_gemini_to_the_request_schema() -> None:
     assert configs[0].response_json_schema == schema
 
 
-class _DecisionsResponse:
-    def __init__(self, status_code: int, payload: dict) -> None:
-        self.status_code = status_code
-        self._payload = payload
-        self.text = json.dumps(payload)
-
-    def json(self) -> dict:
-        return self._payload
 
 
-def test_decisions_client_hides_key_and_routes_only_to_non_retaining_providers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-test-secret")
-    client = utils.build_single_prompt_clients("openrouter_decisions")["openrouter_decisions"]
-    assert "sk-or-test-secret" not in repr(client)
-    captured: dict[str, object] = {}
-
-    def fake_post(url, *, json, headers, timeout):
-        captured.update(url=url, body=json, headers=headers, timeout=timeout)
-        return _DecisionsResponse(200, {"answers": {"same": {"type": "noul", "noul": 0.9}}})
-
-    monkeypatch.setattr(utils.httpx, "post", fake_post)
-    questions = {"same": {"type": "noul", "instructions": "Same?", "criteria": {"true": "yes", "false": "no"}}}
-
-    answers = utils.request_decisions(client, model_name="typesafe/jev-1.13", state={"a": 1}, questions=questions)
-
-    assert answers == {"same": {"type": "noul", "noul": 0.9}}
-    assert captured["url"] == "https://openrouter.ai/api/alpha/decisions"
-    assert captured["body"] == {
-        "model": "typesafe/jev-1.13",
-        "state": {"a": 1},
-        "questions": questions,
-        "provider": {"data_collection": "deny", "zdr": True},
-    }
-    assert captured["headers"] == {"Authorization": "Bearer sk-or-test-secret"}
+_JUDGE_SCRIPT = """
+import json, os, sys
+request = json.load(sys.stdin)
+with open(sys.argv[1], "a") as stream:
+    stream.write(json.dumps({**request, "env": os.environ.get("JUDGE_SWITCH")}) + "\\n")
+mode = sys.argv[2]
+judge = request["judge"] or {"provider": "first", "model": "m1", "effort": None}
+if mode == "switches":
+    judge = {"provider": "second", "model": "m2", "effort": None}
+reply = {"judge": judge, "usage": {"input_tokens": 7, "output_tokens": 2}}
+if mode == "fails":
+    print(json.dumps({**reply, "error": "quota exhausted"}))
+    sys.exit(1)
+if mode != "garbage":
+    print(json.dumps({**reply, "text": '{"correctness": 5}'}))
+"""
 
 
-def test_decisions_client_raises_on_http_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(utils.httpx, "post", lambda *a, **k: _DecisionsResponse(429, {"error": {"message": "rate limit"}}))
+def _judge_client(tmp_path: Path, mode: str) -> utils.JudgeCommandClient:
+    script = tmp_path / "judge.py"
+    script.write_text(_JUDGE_SCRIPT, encoding="utf-8")
+    return utils.JudgeCommandClient((sys.executable, str(script), str(tmp_path / "requests.jsonl"), mode))
 
-    with pytest.raises(RuntimeError, match="429"):
-        utils.request_decisions(utils.OpenRouterDecisionsClient(api_key="k"), model_name="m", state="s", questions={})
+
+def _judge_call(client: utils.JudgeCommandClient) -> tuple[dict | None, str]:
+    return utils.generate_json_payload(
+        client, client_name="command", model_name="command", prompt="p", system_instruction="s", max_output_tokens=10
+    )
 
 
-def test_openrouter_json_client_requests_json_from_non_collecting_providers() -> None:
-    captured: list[dict] = []
+def test_judge_command_pins_the_judge_that_answered_and_logs_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    log = tmp_path / "calls.jsonl"
+    monkeypatch.setenv("LLM_CALL_LOG", str(log))
+    monkeypatch.setenv("JUDGE_SWITCH", "kept")
+    client = _judge_client(tmp_path, "answers")
 
-    class _Responses:
-        def create(self, **kwargs):
-            captured.append(kwargs)
-            return utils.CliResponse(output_text='{"ok": true}')
+    assert _judge_call(client) == ({"correctness": 5}, "")
+    assert _judge_call(client) == ({"correctness": 5}, "")
 
-    class _Client:
-        responses = _Responses()
+    requests = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
+    judge = {"provider": "first", "model": "m1", "effort": None}
+    assert requests[0] == {"system_instruction": "s", "prompt": "p", "judge": None, "env": "kept"}
+    assert requests[1]["judge"] == judge == client.judge
+    record = json.loads(log.read_text().splitlines()[-1])
+    assert (record["client"], record["model"], record["effort"], record["input_tokens"]) == ("first", "m1", None, 7)
 
-    schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}}
-    for response_schema in (schema, None):
-        payload, error = utils.generate_json_payload(
-            _Client(), client_name="openrouter_json", model_name="openai/gpt-6-luna", prompt="p",
-            system_instruction="s", max_output_tokens=10, response_schema=response_schema,
-        )
-        assert (payload, error) == ({"ok": True}, "")
 
-    assert captured[0]["text"] == {"format": {"type": "json_schema", "name": "response", "schema": schema, "strict": False}}
-    assert captured[1]["text"] == {"format": {"type": "json_object"}}
-    assert all(call["extra_body"] == {"provider": {"data_collection": "deny"}} for call in captured)
+@pytest.mark.parametrize("mode", ["fails", "garbage"])
+def test_a_failed_judge_command_gives_no_answer_and_pins_nothing(tmp_path: Path, mode: str) -> None:
+    client = _judge_client(tmp_path, mode)
+
+    payload, error = _judge_call(client)
+
+    assert payload is None
+    assert "Judge command exited with code" in error
+    assert client.judge is None
+
+
+def test_judge_command_cannot_switch_judges(tmp_path: Path) -> None:
+    client = _judge_client(tmp_path, "switches")
+    client.judge = {"provider": "first", "model": "m1", "effort": None}
+
+    payload, error = _judge_call(client)
+
+    assert payload is None
+    assert "was asked for" in error
+    assert client.judge["provider"] == "first"

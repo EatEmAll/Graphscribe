@@ -172,16 +172,6 @@ def load_embedding_model(
 
     if provider == "openai":
         embeddings = OpenAIEmbeddings(model=model, dimensions=dimension_override)
-    elif provider == "openrouter":
-        openrouter_api_key = get_value_from_env("OPENROUTER_API_KEY")
-        if not openrouter_api_key:
-            raise ValueError("Environment variable 'OPENROUTER_API_KEY' is not set.")
-        embeddings = OpenAIEmbeddings(
-            model=model,
-            dimensions=dimension_override,
-            api_key=openrouter_api_key,
-            base_url="https://openrouter.ai/api/v1",
-        )
     elif provider == "gemini":
         embeddings = VertexAIEmbeddings(model=model)
     elif provider == "sentence-transformer":

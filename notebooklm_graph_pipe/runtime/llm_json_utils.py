@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -14,17 +13,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-import httpx
 from google import genai
 from google.genai import types
 from openai import OpenAI
 
-OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
-OPENROUTER_DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
-# Route decision requests only to providers that neither collect nor retain request data.
-OPENROUTER_DECISIONS_PROVIDER: dict[str, Any] = {"data_collection": "deny", "zdr": True}
-# The openrouter_json client asks for JSON output and uses only providers that do not collect request data.
-OPENROUTER_JSON_PROVIDER: dict[str, Any] = {"data_collection": "deny"}
 CLI_JSON_SCHEMA: dict[str, Any] = {"type": "object", "additionalProperties": True}
 CODEX_CLI_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -78,40 +70,30 @@ class SubscriptionCliClient:
     timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS
 
 
-@dataclass(frozen=True)
-class OpenRouterDecisionsClient:
-    """OpenRouter decision models (typed questions in, probabilities out) on the alpha Decisions API."""
+@dataclass
+class JudgeCommandClient:
+    """An external judge program, run once per call.
 
-    api_key: str = field(repr=False)
-    timeout_seconds: float = 60.0
+    It reads one JSON request on stdin: ``system_instruction``, ``prompt`` and ``judge``, which is
+    null until a judge has answered. It writes one JSON reply on stdout: ``judge`` (``provider``,
+    ``model``, ``effort``), ``text`` and ``usage``, and exits nonzero with ``error`` instead of
+    ``text`` when no usable answer exists. A request that names a judge is answered by that judge or
+    not at all. The program receives this process's environment and must itself limit what reaches
+    the model it calls.
+    """
 
-
-def request_decisions(
-    client: OpenRouterDecisionsClient,
-    *,
-    model_name: str,
-    state: Any,
-    questions: dict[str, Any],
-) -> dict[str, Any]:
-    """Return the answers object for one Decisions API request; raises on an HTTP error."""
-    response = httpx.post(
-        OPENROUTER_DECISIONS_URL,
-        json={"model": model_name, "state": state, "questions": questions, "provider": OPENROUTER_DECISIONS_PROVIDER},
-        headers={"Authorization": f"Bearer {client.api_key}"},
-        timeout=client.timeout_seconds,
-    )
-    if response.status_code != 200:
-        raise RuntimeError(f"Decisions API returned {response.status_code}: {response.text[:300]}")
-    answers = response.json().get("answers")
-    if not isinstance(answers, dict):
-        raise RuntimeError("Decisions API response has no answers object.")
-    return answers
+    command: tuple[str, ...]
+    timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS
+    # The judge that answered first; later calls name it, so one client never mixes judges.
+    judge: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
 class CliResponse:
     output_text: str
     usage: dict[str, Any] | None = None
+    # Who answered, when a judge command chose.
+    judge: dict[str, Any] | None = None
 
 
 def extract_response_text(response: Any) -> str:
@@ -141,90 +123,6 @@ def parse_json_object(text: str) -> dict[str, Any] | None:
         except json.JSONDecodeError:
             return None
     return payload if isinstance(payload, dict) else None
-
-
-def stable_json_dumps(payload: Any) -> str:
-    return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
-
-
-def make_cache_key(*, namespace: str, payload: Any) -> str:
-    digest = hashlib.sha256()
-    digest.update(namespace.encode("utf-8"))
-    digest.update(b":")
-    digest.update(stable_json_dumps(payload).encode("utf-8"))
-    return digest.hexdigest()
-
-
-class JsonDiskCache:
-    def __init__(self, path: str | Path | None) -> None:
-        self.path = Path(path) if path else None
-        self.records: dict[str, Any] = {}
-        self.hits = 0
-        self._dirty = False
-        self._load()
-
-    def _load(self) -> None:
-        if self.path is None or not self.path.exists():
-            return
-        try:
-            payload = json.loads(self.path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            print(f"  Warning: failed to load cache '{self.path}': {exc}")
-            return
-
-        if isinstance(payload, dict) and isinstance(payload.get("records"), dict):
-            self.records = payload["records"]
-            return
-        if isinstance(payload, dict):
-            self.records = payload
-            return
-        print(f"  Warning: cache '{self.path}' did not contain a JSON object.")
-
-    def get(self, key: str) -> Any | None:
-        value = self.records.get(key)
-        if value is not None:
-            self.hits += 1
-        return value
-
-    def set(self, key: str, value: Any) -> None:
-        if self.records.get(key) == value:
-            return
-        self.records[key] = value
-        self._dirty = True
-
-    def save(self) -> None:
-        if self.path is None or not self._dirty:
-            return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps({"records": self.records}, ensure_ascii=True, sort_keys=True, indent=2),
-                encoding="utf-8",
-            )
-            self._dirty = False
-        except Exception as exc:
-            print(f"  Warning: failed to save cache '{self.path}': {exc}")
-
-
-def is_transient_model_error(exc: Exception) -> bool:
-    message = str(exc).lower()
-    transient_markers = (
-        "getaddrinfo failed",
-        "temporarily unavailable",
-        "connection reset",
-        "connection aborted",
-        "connection refused",
-        "deadline",
-        "timed out",
-        "timeout",
-        "429",
-        "503",
-        "rate limit",
-        "service unavailable",
-        "unavailable",
-        "socket",
-    )
-    return any(marker in message for marker in transient_markers)
 
 
 def generate_json_payload(
@@ -317,6 +215,9 @@ def _log_call(
     path = os.environ.get("LLM_CALL_LOG")
     if not path:
         return
+    judge = getattr(source, "judge", None)
+    if judge:
+        client_name, model_name, reasoning_effort = judge["provider"], judge["model"], judge["effort"]
     record = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "client": client_name,
@@ -344,6 +245,17 @@ def build_openai_compatible_client(*, api_key: str, base_url: str | None = None)
     return OpenAI(**kwargs)
 
 
+def cli_timeout_seconds() -> float:
+    timeout_raw = os.environ.get("LLM_CLI_TIMEOUT_SECONDS", str(DEFAULT_CLI_TIMEOUT_SECONDS))
+    try:
+        timeout_seconds = float(timeout_raw)
+    except ValueError as exc:
+        raise RuntimeError("LLM_CLI_TIMEOUT_SECONDS must be a number.") from exc
+    if timeout_seconds <= 0:
+        raise RuntimeError("LLM_CLI_TIMEOUT_SECONDS must be positive.")
+    return timeout_seconds
+
+
 def build_single_prompt_clients(*client_names: str) -> dict[str, Any]:
     clients: dict[str, Any] = {}
     for raw_client_name in client_names:
@@ -362,33 +274,14 @@ def build_single_prompt_clients(*client_names: str) -> dict[str, Any]:
                 raise RuntimeError("Set OPENAI_API_KEY environment variable.")
             clients[client_name] = build_openai_compatible_client(api_key=api_key)
             continue
-        if client_name in {"openrouter", "openrouter_json"}:
-            api_key = os.environ.get("OPENROUTER_API_KEY", "")
-            if not api_key:
-                raise RuntimeError("Set OPENROUTER_API_KEY environment variable.")
-            clients[client_name] = build_openai_compatible_client(api_key=api_key, base_url=OPENROUTER_BASE_URL)
-            continue
-        if client_name == "openrouter_decisions":
-            api_key = os.environ.get("OPENROUTER_API_KEY", "")
-            if not api_key:
-                raise RuntimeError("Set OPENROUTER_API_KEY environment variable.")
-            clients[client_name] = OpenRouterDecisionsClient(api_key=api_key)
-            continue
         if client_name in {"codex", "claude"}:
             executable = shutil.which(client_name)
             if not executable:
                 raise RuntimeError(f"Install the {client_name} CLI and ensure it is available on PATH.")
-            timeout_raw = os.environ.get("LLM_CLI_TIMEOUT_SECONDS", str(DEFAULT_CLI_TIMEOUT_SECONDS))
-            try:
-                timeout_seconds = float(timeout_raw)
-            except ValueError as exc:
-                raise RuntimeError("LLM_CLI_TIMEOUT_SECONDS must be a number.") from exc
-            if timeout_seconds <= 0:
-                raise RuntimeError("LLM_CLI_TIMEOUT_SECONDS must be positive.")
             clients[client_name] = SubscriptionCliClient(
                 name=client_name,
                 executable=executable,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=cli_timeout_seconds(),
             )
             continue
         raise ValueError(f"Unsupported single-prompt client '{raw_client_name}'.")
@@ -421,25 +314,7 @@ def _generate_structured_response(
                 response_json_schema=response_schema,
             ),
         )
-    if normalized_client == "openrouter_json":
-        # Mirrors the Gemini path: the role's schema when it has one, otherwise plain JSON mode.
-        text_format = (
-            {"type": "json_schema", "name": "response", "schema": response_schema, "strict": False}
-            if response_schema
-            else {"type": "json_object"}
-        )
-        return client.responses.create(
-            model=model_name,
-            input=[
-                {"role": "system", "content": system_instruction},
-                {"role": "user", "content": prompt},
-            ],
-            max_output_tokens=max_output_tokens,
-            temperature=temperature,
-            text={"format": text_format},
-            extra_body={"provider": OPENROUTER_JSON_PROVIDER},
-        )
-    if normalized_client in {"openai", "openrouter"}:
+    if normalized_client == "openai":
         return client.responses.create(
             model=model_name,
             input=[
@@ -459,7 +334,47 @@ def _generate_structured_response(
             system_instruction=system_instruction,
             reasoning_effort=reasoning_effort,
         )
+    if normalized_client == "command":
+        if not isinstance(client, JudgeCommandClient):
+            raise TypeError("Expected a judge command client.")
+        return _generate_command_response(client, prompt=prompt, system_instruction=system_instruction)
     raise ValueError(f"Unsupported single-prompt client '{client_name}'.")
+
+
+def _generate_command_response(client: JudgeCommandClient, *, prompt: str, system_instruction: str) -> CliResponse:
+    request = {"system_instruction": system_instruction, "prompt": prompt, "judge": client.judge}
+    with _CLI_SLOTS:
+        try:
+            completed = subprocess.run(
+                list(client.command),
+                input=json.dumps(request),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=client.timeout_seconds,
+                check=False,
+                shell=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"Judge command timed out after {client.timeout_seconds:g} seconds.") from exc
+    reply = parse_json_object(completed.stdout) or {}
+    judge = reply.get("judge")
+    if not (isinstance(judge, dict) and judge.get("provider") and judge.get("model") and "effort" in judge):
+        judge = None
+    usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else None
+    text = reply.get("text")
+    if completed.returncode != 0 or judge is None or not isinstance(text, str):
+        reason = str(reply.get("error") or completed.stderr.strip() or "no usable reply")[-500:]
+        error = RuntimeError(f"Judge command exited with code {completed.returncode}: {reason}")
+        error.judge = judge
+        raise _with_usage(error, usage)
+    if client.judge is not None and judge != client.judge:
+        error = RuntimeError(f"Judge command answered as {judge} although {client.judge} was asked for.")
+        error.judge = judge
+        raise _with_usage(error, usage)
+    client.judge = judge
+    return CliResponse(output_text=text.strip(), usage=usage, judge=judge)
 
 
 def _generate_cli_response(
