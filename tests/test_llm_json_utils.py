@@ -111,7 +111,33 @@ def test_codex_call_that_used_a_tool_is_refused(monkeypatch: pytest.MonkeyPatch,
     payload, error = call("codex")
 
     assert payload is None
-    assert "tool" in error
+    assert item_type in error
+
+
+REPLY = {"type": "agent_message", "text": "done"}
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        # A substituted model is reported as an error item of a turn that still completes.
+        codex_events({"type": "error", "message": "model rerouted: asked -> served"}, REPLY),
+        codex_events(REPLY) + '{"type":"error","message":"retrying"}\n',
+        codex_events(),
+        codex_events(REPLY, usage={"input_tokens": None}),
+        codex_events(REPLY).replace('{"type": "turn.started"}\n', ""),
+        codex_events(REPLY) + codex_events(REPLY).splitlines()[-1] + "\n",
+    ],
+)
+def test_codex_call_whose_stream_is_not_one_plain_reply_is_refused(
+    monkeypatch: pytest.MonkeyPatch, stdout: str
+) -> None:
+    monkeypatch.setattr(utils, "_run_cli", fake_codex({}, stdout=stdout))
+
+    payload, error = call("codex")
+
+    assert payload is None
+    assert "Codex CLI" in error
 
 
 @pytest.mark.parametrize("stdout", ["", "not json\n", '{"type":"turn.started"}\n'])

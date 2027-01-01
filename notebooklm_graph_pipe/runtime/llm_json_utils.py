@@ -65,8 +65,11 @@ CODEX_SETTINGS = (
     'default_permissions="graphscribe"',
     CODEX_PERMISSION_PROFILE,
 )
-# Item types a Codex call may report. Anything else is a tool at work.
-CODEX_ALLOWED_ITEMS = frozenset({"agent_message", "reasoning", "error"})
+# The events and item types of a call that only replied. Anything else refuses the response.
+CODEX_TURN_EVENTS = frozenset(
+    {"thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed"}
+)
+CODEX_ALLOWED_ITEMS = frozenset({"agent_message", "reasoning"})
 
 
 @dataclass(frozen=True)
@@ -569,18 +572,24 @@ def _generate_codex_response(
             }
     if completed.returncode != 0 or any(event.get("type") == "turn.failed" for event in events):
         raise _cli_failure("codex", completed, usage)
-    used = sorted({
-        str((event.get("item") or {}).get("type"))
-        for event in events
-        if str(event.get("type", "")).startswith("item.")
-        and (event.get("item") or {}).get("type") not in CODEX_ALLOWED_ITEMS
-    })
-    if used:
+    # Accept only a whole turn that holds the reply: anything more is a tool at work or a notice
+    # such as a model substitution, and a stream cut short proves neither.
+    kinds = [str(event.get("type")) for event in events]
+    items = [str((event.get("item") or {}).get("type")) for event in events
+             if str(event.get("type")).startswith("item.")]
+    refused = sorted((set(kinds) - CODEX_TURN_EVENTS) | (set(items) - CODEX_ALLOWED_ITEMS))
+    if refused:
         raise _with_usage(
-            RuntimeError(f"Codex CLI used a tool ({', '.join(used)}), so the response is refused."), usage
+            RuntimeError(f"Codex CLI reported {', '.join(refused)} besides a reply, so the response is refused."),
+            usage,
         )
-    if usage is None or not all(events):
-        # Without a complete event stream there is no evidence that no tool ran.
+    if (
+        "turn.started" not in kinds
+        or kinds.count("turn.completed") != 1
+        or "agent_message" not in items
+        or usage is None
+        or not all(isinstance(usage[name], int) for name in ("input_tokens", "output_tokens"))
+    ):
         raise _with_usage(RuntimeError("Codex CLI returned an incomplete event stream."), usage)
     if not output_path.exists():
         raise _with_usage(RuntimeError("Codex CLI did not write its final response."), usage)
