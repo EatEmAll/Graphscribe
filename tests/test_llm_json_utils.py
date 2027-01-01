@@ -419,6 +419,16 @@ def test_a_failed_judge_command_gives_no_answer_and_pins_nothing(tmp_path: Path,
     assert client.judge is None
 
 
+def test_a_failed_judge_command_is_not_run_again(tmp_path: Path) -> None:
+    payload, _ = utils.generate_json_payload(
+        _judge_client(tmp_path, "fails"), client_name="command", model_name="command", prompt="p",
+        system_instruction="s", max_output_tokens=10, max_attempts=2,
+    )
+
+    assert payload is None
+    assert len((tmp_path / "requests.jsonl").read_text().splitlines()) == 1
+
+
 def test_judge_command_cannot_switch_judges(tmp_path: Path) -> None:
     client = _judge_client(tmp_path, "switches")
     client.judge = {"provider": "first", "model": "m1", "effort": None}

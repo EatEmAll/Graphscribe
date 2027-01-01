@@ -154,7 +154,7 @@ The evaluator records both answers, deterministic citation-validity metrics, a f
 {"single_prompt": {"evaluation_judge": {"client": "command", "command": ["/path/to/judge"]}}}
 ```
 
-The program reads one JSON object on stdin with `system_instruction`, `prompt` and `judge`, which is `null` until a judge has answered. It writes one JSON object on stdout with `judge` (`provider`, `model`, `effort`), `text` (the judge's reply) and `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`). Without a usable answer it exits nonzero and gives `error` instead of `text`. After the first answer every request of the same measurement names that judge, and the program answers with it or fails, so one paper's two sides are never judged by different judges. The program inherits the caller's environment and is responsible for what reaches the model it runs. `LLM_CLI_TIMEOUT_SECONDS` bounds each run.
+The program reads one JSON object on stdin with `system_instruction`, `prompt` and `judge`, which is `null` until a judge has answered. It writes one JSON object on stdout with `judge` (`provider`, `model`, `effort`), `text` (the judge's reply) and `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`). Without a usable answer it exits nonzero and gives `error` instead of `text`; the measurement then fails rather than running the program again. After the first answer every request of the same measurement names that judge, and the program answers with it or fails, so one paper's two sides are never judged by different judges. The program inherits the caller's environment and is responsible for what reaches the model it runs. `LLM_CLI_TIMEOUT_SECONDS` bounds each run.
 
 ## Updates, failure handling, and deletion
 

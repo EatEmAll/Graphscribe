@@ -77,8 +77,8 @@ class JudgeCommandClient:
     It reads one JSON request on stdin: ``system_instruction``, ``prompt`` and ``judge``, which is
     null until a judge has answered. It writes one JSON reply on stdout: ``judge`` (``provider``,
     ``model``, ``effort``), ``text`` and ``usage``, and exits nonzero with ``error`` instead of
-    ``text`` when no usable answer exists. A request that names a judge is answered by that judge or
-    not at all. The program receives this process's environment and must itself limit what reaches
+    ``text`` when no usable answer exists, which is not retried here. A request that names a judge is
+    answered by that judge or not at all. The program receives this process's environment and must itself limit what reaches
     the model it calls.
     """
 
@@ -160,7 +160,9 @@ def generate_json_payload(
         except Exception as exc:
             _log_call(*call, source=exc, error_type=type(exc).__name__)
             last_error = f"{type(exc).__name__}: {exc}"
-            if attempt < attempts and (retry_on_exception is None or retry_on_exception(exc)):
+            # A judge command decides what is worth another try; its failure is not asked again.
+            final = client_name == "command"
+            if attempt < attempts and not final and (retry_on_exception is None or retry_on_exception(exc)):
                 if retry_sleep_seconds > 0:
                     time.sleep(retry_sleep_seconds * attempt)
                 continue
