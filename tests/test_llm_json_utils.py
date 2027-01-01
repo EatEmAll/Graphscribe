@@ -206,7 +206,7 @@ def test_codex_permission_profile_hides_a_host_file(tmp_path: Path) -> None:
         ("codex", "", "stream error: exceeded retry limit, last status: 429 Too Many Requests"),
     ],
 )
-def test_quota_refusal_raises_at_once_without_the_cli_text(
+def test_quota_refusal_is_not_retried_and_keeps_no_cli_text(
     monkeypatch: pytest.MonkeyPatch, client_name: str, stdout: str, stderr: str
 ) -> None:
     calls = []
@@ -217,11 +217,11 @@ def test_quota_refusal_raises_at_once_without_the_cli_text(
 
     monkeypatch.setattr(utils, "_run_cli", fake_run)
 
-    with pytest.raises(utils.ModelQuotaError) as caught:
-        call(client_name, max_attempts=3)
+    payload, error = call(client_name, max_attempts=3)
 
+    assert payload is None
     assert len(calls) == 1
-    assert str(caught.value) == f"The {client_name} subscription refused the call for quota."
+    assert error == f"Model request failed: ModelQuotaError: The {client_name} subscription refused the call for quota."
 
 
 def test_answer_text_about_limits_is_not_a_quota_refusal(monkeypatch: pytest.MonkeyPatch) -> None:
