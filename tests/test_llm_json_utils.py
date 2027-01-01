@@ -226,27 +226,23 @@ def test_codex_permission_profile_hides_a_host_file(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("client_name", "stdout", "stderr"),
     [
-        ("claude", "Claude AI usage limit reached|1790000000", ""),
-        ("claude", "", "You've hit your session limit · resets 9pm (Somewhere)"),
-        ("codex", '{"type":"turn.failed","error":{"message":"You\'ve hit your usage limit. Try again at 9pm."}}\n', ""),
-        ("codex", "", "stream error: exceeded retry limit, last status: 429 Too Many Requests"),
+        ("claude", "usage limit reached", "a warning"),
+        ("codex", '{"type":"turn.failed","error":{"message":"usage limit reached"}}\n', "Reading prompt from stdin..."),
+        ("codex", "", "usage limit reached"),
     ],
 )
-def test_failed_cli_call_returns_none_of_the_cli_text(
+def test_failed_cli_call_keeps_the_reason_from_either_stream(
     monkeypatch: pytest.MonkeyPatch, client_name: str, stdout: str, stderr: str
 ) -> None:
-    def fake_run(args, *, prompt, cwd, timeout_seconds):
-        return subprocess.CompletedProcess(args, 1, stdout, stderr)
+    monkeypatch.setattr(
+        utils.subprocess, "run", lambda args, **kwargs: subprocess.CompletedProcess(args, 1, stdout, stderr)
+    )
 
-    monkeypatch.setattr(utils, "_run_cli", fake_run)
-
-    payload, error = call(client_name, max_attempts=2)
+    payload, error = call(client_name)
 
     assert payload is None
-    assert error == (
-        "Model request failed after retries: RuntimeError: "
-        f"The {client_name} CLI call failed with exit code 1."
-    )
+    assert "exited with code 1" in error
+    assert "usage limit reached" in error
 
 
 def test_every_call_is_logged_with_its_tokens_and_without_text(

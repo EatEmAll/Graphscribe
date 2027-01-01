@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import os
 import re
 import shutil
@@ -496,19 +495,6 @@ def _with_usage(error: Exception, usage: dict[str, Any] | None) -> Exception:
     return error
 
 
-def _cli_failure(
-    client_name: str, completed: subprocess.CompletedProcess[str], usage: dict[str, Any] | None = None
-) -> Exception:
-    # The CLI's own text can name the account and its quota reset time, and the returned error
-    # travels into API responses and receipts, so that text goes to the local log only.
-    logging.getLogger(__name__).warning(
-        "%s CLI failed: %s", client_name, (completed.stderr or completed.stdout).strip()[-500:]
-    )
-    return _with_usage(
-        RuntimeError(f"The {client_name} CLI call failed with exit code {completed.returncode}."), usage
-    )
-
-
 def _generate_codex_response(
     client: SubscriptionCliClient,
     temp_path: Path,
@@ -570,8 +556,6 @@ def _generate_codex_response(
                 name: event["usage"].get(name)
                 for name in ("input_tokens", "cached_input_tokens", "output_tokens")
             }
-    if completed.returncode != 0 or any(event.get("type") == "turn.failed" for event in events):
-        raise _cli_failure("codex", completed, usage)
     # Accept only a whole turn that holds the reply: anything more is a tool at work or a notice
     # such as a model substitution, and a stream cut short proves neither.
     kinds = [str(event.get("type")) for event in events]
@@ -629,8 +613,6 @@ def _generate_claude_response(
     if reasoning_effort:
         args.extend(["--effort", reasoning_effort])
     completed = _run_cli(args, prompt=prompt, cwd=temp_path, timeout_seconds=client.timeout_seconds)
-    if completed.returncode != 0:
-        raise _cli_failure("claude", completed)
     try:
         envelope = json.loads(completed.stdout)
     except json.JSONDecodeError as exc:
@@ -654,7 +636,7 @@ def _run_cli(
     env = {name: os.environ[name] for name in CLI_ENV_ALLOWLIST if name in os.environ}
     with _CLI_SLOTS:
         try:
-            return subprocess.run(
+            completed = subprocess.run(
                 args,
                 input=prompt,
                 cwd=cwd,
@@ -669,3 +651,10 @@ def _run_cli(
             )
         except subprocess.TimeoutExpired as exc:
             raise TimeoutError(f"{Path(args[0]).stem} CLI timed out after {timeout_seconds:g} seconds.") from exc
+    if completed.returncode != 0:
+        # Codex reports the reason in its stdout events and Claude often on stdout, so keep both.
+        streams = (completed.stderr, completed.stdout)
+        details = "\n".join(stream.strip() for stream in streams if stream.strip())[-500:]
+        suffix = f": {details}" if details else ""
+        raise RuntimeError(f"{Path(args[0]).stem} CLI exited with code {completed.returncode}{suffix}")
+    return completed
