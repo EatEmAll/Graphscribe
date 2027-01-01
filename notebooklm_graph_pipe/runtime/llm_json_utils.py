@@ -521,8 +521,9 @@ def _generate_codex_response(
     reasoning_effort: str | None,
 ) -> CliResponse:
     codex_home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
-    for name in ("AGENTS.md", "AGENTS.override.md"):
-        # Codex adds these to every call, and no option turns them off.
+    for name in ("AGENTS.md", "AGENTS.override.md", ".env"):
+        # Codex adds the instruction files to every call and loads .env into its own environment,
+        # restoring variables the allowlist removed. No option turns either off.
         if (codex_home / name).exists():
             raise RuntimeError(f"Codex CLI home holds {name}; set CODEX_HOME to a directory without it.")
     schema_path = temp_path / "output-schema.json"

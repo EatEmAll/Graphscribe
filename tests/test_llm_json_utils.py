@@ -123,11 +123,11 @@ def test_codex_call_without_a_readable_event_stream_is_refused(monkeypatch: pyte
     assert payload is None
 
 
-@pytest.mark.parametrize("name", ["AGENTS.md", "AGENTS.override.md"])
-def test_codex_refuses_a_home_with_global_instructions(
+@pytest.mark.parametrize("name", ["AGENTS.md", "AGENTS.override.md", ".env"])
+def test_codex_refuses_a_home_with_files_it_would_load(
     monkeypatch: pytest.MonkeyPatch, clean_codex_home: Path, name: str
 ) -> None:
-    (clean_codex_home / name).write_text("Always run the shell.", encoding="utf-8")
+    (clean_codex_home / name).write_text("OPENAI_API_KEY=not-a-key", encoding="utf-8")
     monkeypatch.setattr(utils, "_run_cli", lambda *a, **k: pytest.fail("codex must not start"))
 
     payload, error = call("codex")
