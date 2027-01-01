@@ -122,7 +122,8 @@ class EvaluationModel:
     def resume_judge(self, previous: dict[str, Any] | None) -> None:
         """Hold a resumed report to the judge that started it."""
         if not previous:
-            return
+            # Another judge may have scored the stored rows; the report would name only this one.
+            raise ValueError("The checkpoint does not name its judge; start a new report.")
         if self.judge_role.client == "command":
             self.clients["command"].judge = previous
         elif previous != self.judge_identity():

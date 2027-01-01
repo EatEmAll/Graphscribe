@@ -126,7 +126,8 @@ def test_evaluation_model_refuses_a_checkpoint_of_another_judge() -> None:
         PromptRoleConfig("genai", "questions"), PromptRoleConfig("genai", "judge"), {"genai": object()}
     )
 
-    model.resume_judge(None)
     model.resume_judge({"provider": "genai", "model": "judge", "effort": None})
+    with pytest.raises(ValueError, match="does not name its judge"):
+        model.resume_judge(None)
     with pytest.raises(ValueError, match="route the same judge"):
         model.resume_judge({"provider": "codex", "model": "gpt-6-luna", "effort": "medium"})
