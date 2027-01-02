@@ -110,8 +110,7 @@ Typed source-package ingestion uses the separate write token (`--write-token-pat
 
 - `POST /v1/corpora/{key}/ingestions` stages a package. Staging embeds the parents and extracts the graph of that revision only, with the capacity-headroom guard; the revision stays invisible to active search.
 - `GET /v1/ingestions/{id}` and `GET /v1/ingestions/{id}/evaluation-context` report status and the measured graph, canary, and capacity metrics.
-- `POST /v1/ingestions/{id}:measure` takes up to 20 fixed questions, answers each in `hybrid` and `graph_hybrid` on the active corpus and on a read-only preview in which the staged revision replaces its document's active one, judges both with each cited context in full by one [evaluation judge](#evaluation-judge), and returns `baseline_quality_ratio`, `effective_citation_ratio`, and `unsupported_claim_delta` plus per-question scores. Identical answers reuse one judgment. The response, the report and the record name the judge. The full report is kept beside the ingestion record.
-- `POST /v1/ingestions/{id}:evaluate` gates those metrics; `:accept` activates a passing revision atomically.
+- `POST /v1/ingestions/{id}:evaluate` takes no body. It passes a staged revision when every parent is stored with its text and embedding, its graph state is complete, and the database keeps 25% headroom. No model answers or judges anything. `:accept` activates a passing revision atomically.
 - `POST /v1/ingestions/{id}:rollback` retires a pre-acceptance revision and removes a `Document` left with no revision. Repeating it on a rolled-back ingestion reruns only that cleanup.
 
 Retrieval modes are `vector`, `lexical`, `hybrid`, and `graph_hybrid`. `graph_hybrid` is the default. These four are the only accepted values; any other `mode` is rejected with `Unsupported retrieval mode`. Evaluation output and prose elsewhere call `hybrid` "text-hybrid" to contrast it with `graph_hybrid`, but `hybrid` is the value the API accepts.
@@ -148,13 +147,7 @@ The evaluator records both answers, deterministic citation-validity metrics, a f
 
 ### Evaluation judge
 
-`single_prompt.evaluation_judge` defaults to `gpt-6-luna` at medium effort through the `codex` client. The `command` client hands each judgment to an external program, so a deployment can choose the judge and contain it:
-
-```json
-{"single_prompt": {"evaluation_judge": {"client": "command", "command": ["/path/to/judge"]}}}
-```
-
-The program reads one JSON object on stdin with `system_instruction`, `prompt` and `judge`, which is `null` until a judge has answered. It writes one JSON object on stdout with `judge` (`provider`, `model`, `effort`), `text` (the judge's reply) and `usage` (`input_tokens`, `cached_input_tokens`, `output_tokens`). Without a usable answer it exits nonzero and gives `error` instead of `text`; the measurement then fails rather than running the program again. After the first answer every request of the same measurement names that judge, and the program answers with it or fails, so one paper's two sides are never judged by different judges. The program inherits the caller's environment and is responsible for what reaches the model it runs. `LLM_CLI_TIMEOUT_SECONDS` bounds each run.
+`single_prompt.evaluation_judge` defaults to `gpt-6-luna` at medium effort through the `codex` client. Only the evaluation scripts use it; adding a source calls no judge. `LLM_CLI_TIMEOUT_SECONDS` (default 600) bounds each `codex` or `claude` call.
 
 ## Updates, failure handling, and deletion
 

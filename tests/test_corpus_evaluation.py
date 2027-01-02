@@ -105,22 +105,6 @@ def test_evaluation_judge_defaults_to_gpt_6_luna_through_codex(monkeypatch) -> N
     assert model.judge_identity() == {"provider": "codex", "model": "gpt-6-luna", "effort": "medium"}
 
 
-def test_evaluation_model_takes_its_judge_from_a_command(monkeypatch, tmp_path) -> None:
-    monkeypatch.setenv("GOOGLE_API_KEY", "test-google")
-    config = tmp_path / "routing.json"
-    config.write_text(
-        '{"single_prompt": {"evaluation_judge": {"client": "command", "command": ["/opt/judge"]}}}', encoding="utf-8"
-    )
-
-    model = EvaluationModel.from_routing_config(str(config))
-
-    assert model.clients["command"].command == ("/opt/judge",)
-    assert model.judge_identity() is None
-    previous = {"provider": "codex", "model": "gpt-6-luna", "effort": "medium"}
-    model.resume_judge(previous)
-    assert model.judge_identity() == previous
-
-
 def test_evaluation_model_refuses_a_checkpoint_of_another_judge() -> None:
     model = EvaluationModel(
         PromptRoleConfig("genai", "questions"), PromptRoleConfig("genai", "judge"), {"genai": object()}

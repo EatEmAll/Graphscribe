@@ -4,7 +4,6 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 import threading
 import time
 from pathlib import Path
@@ -355,86 +354,3 @@ def test_routed_adapter_constrains_gemini_to_the_request_schema() -> None:
     assert payload == {"nodes": [], "relationships": []}
     assert configs[0].response_mime_type == "application/json"
     assert configs[0].response_json_schema == schema
-
-
-
-
-_JUDGE_SCRIPT = """
-import json, os, sys
-request = json.load(sys.stdin)
-with open(sys.argv[1], "a") as stream:
-    stream.write(json.dumps({**request, "env": os.environ.get("JUDGE_SWITCH")}) + "\\n")
-mode = sys.argv[2]
-judge = request["judge"] or {"provider": "first", "model": "m1", "effort": None}
-if mode == "switches":
-    judge = {"provider": "second", "model": "m2", "effort": None}
-reply = {"judge": judge, "usage": {"input_tokens": 7, "output_tokens": 2}}
-if mode == "fails":
-    print(json.dumps({**reply, "error": "quota exhausted"}))
-    sys.exit(1)
-if mode != "garbage":
-    print(json.dumps({**reply, "text": '{"correctness": 5}'}))
-"""
-
-
-def _judge_client(tmp_path: Path, mode: str) -> utils.JudgeCommandClient:
-    script = tmp_path / "judge.py"
-    script.write_text(_JUDGE_SCRIPT, encoding="utf-8")
-    return utils.JudgeCommandClient((sys.executable, str(script), str(tmp_path / "requests.jsonl"), mode))
-
-
-def _judge_call(client: utils.JudgeCommandClient) -> tuple[dict | None, str]:
-    return utils.generate_json_payload(
-        client, client_name="command", model_name="command", prompt="p", system_instruction="s", max_output_tokens=10
-    )
-
-
-def test_judge_command_pins_the_judge_that_answered_and_logs_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    log = tmp_path / "calls.jsonl"
-    monkeypatch.setenv("LLM_CALL_LOG", str(log))
-    monkeypatch.setenv("JUDGE_SWITCH", "kept")
-    client = _judge_client(tmp_path, "answers")
-
-    assert _judge_call(client) == ({"correctness": 5}, "")
-    assert _judge_call(client) == ({"correctness": 5}, "")
-
-    requests = [json.loads(line) for line in (tmp_path / "requests.jsonl").read_text().splitlines()]
-    judge = {"provider": "first", "model": "m1", "effort": None}
-    assert requests[0] == {"system_instruction": "s", "prompt": "p", "judge": None, "env": "kept"}
-    assert requests[1]["judge"] == judge == client.judge
-    record = json.loads(log.read_text().splitlines()[-1])
-    assert (record["client"], record["model"], record["effort"], record["input_tokens"]) == ("first", "m1", None, 7)
-
-
-@pytest.mark.parametrize("mode", ["fails", "garbage"])
-def test_a_failed_judge_command_gives_no_answer_and_pins_nothing(tmp_path: Path, mode: str) -> None:
-    client = _judge_client(tmp_path, mode)
-
-    payload, error = _judge_call(client)
-
-    assert payload is None
-    assert "Judge command exited with code" in error
-    assert client.judge is None
-
-
-def test_a_failed_judge_command_is_not_run_again(tmp_path: Path) -> None:
-    payload, _ = utils.generate_json_payload(
-        _judge_client(tmp_path, "fails"), client_name="command", model_name="command", prompt="p",
-        system_instruction="s", max_output_tokens=10, max_attempts=2,
-    )
-
-    assert payload is None
-    assert len((tmp_path / "requests.jsonl").read_text().splitlines()) == 1
-
-
-def test_judge_command_cannot_switch_judges(tmp_path: Path) -> None:
-    client = _judge_client(tmp_path, "switches")
-    client.judge = {"provider": "first", "model": "m1", "effort": None}
-
-    payload, error = _judge_call(client)
-
-    assert payload is None
-    assert "was asked for" in error
-    assert client.judge["provider"] == "first"

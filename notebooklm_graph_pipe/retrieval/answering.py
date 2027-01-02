@@ -68,11 +68,7 @@ class GroundedAnswerer:
         *,
         mode: str = "graph_hybrid",
         graph_hops: int = 1,
-        include_cited_text: bool = False,
     ) -> dict[str, Any]:
-        """Answer from retrieved context; ``include_cited_text`` adds each cited context verbatim
-        so an evaluation judge sees the evidence the answer model saw, not a 280-character preview.
-        """
         result = self.retriever.search(
             SearchRequest(question, mode=mode, graph_hops=graph_hops, include_diagnostics=True)
         )
@@ -148,10 +144,7 @@ class GroundedAnswerer:
         return {
             "answer": answer,
             "citations": [
-                {**valid[citation].citation_payload(), "text": valid[citation].text}
-                if include_cited_text
-                else valid[citation].citation_payload()
-                for citation in citation_ids
+                valid[citation].citation_payload() for citation in citation_ids
             ],
             "retrieval": result.diagnostics,
             "warnings": warnings,

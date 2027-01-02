@@ -55,11 +55,8 @@ class Service:
             "schema_version": "graphscribe-staged-evaluation-context-v1",
         }
 
-    def measure_ingestion(self, ingestion_id, payload):
-        return {"id": ingestion_id, "questions": payload["questions"]}
-
-    def evaluate_ingestion(self, ingestion_id, metrics):
-        return {"id": ingestion_id, "status": "evaluated", "metrics": metrics}
+    def evaluate_ingestion(self, ingestion_id):
+        return {"id": ingestion_id, "status": "evaluated"}
 
     def accept_ingestion(self, ingestion_id):
         return {"id": ingestion_id, "status": "accepted"}
@@ -182,36 +179,25 @@ def test_lightweight_source_resolution_app_has_only_read_surface() -> None:
     assert client.post("/v1/corpora/demo/ingestions", headers=headers, json={}).status_code == 404
 
 
-def test_evaluation_endpoint_enforces_complete_metric_contract() -> None:
+def test_evaluation_needs_write_authority_and_takes_nothing_from_the_caller() -> None:
     client = TestClient(create_app(Service(), "r" * 32, "w" * 32))
-    headers = {"Authorization": f"Bearer {'w' * 32}"}
-    incomplete = client.post(
-        "/v1/ingestions/ingestion:evaluate",
-        headers=headers,
-        json={"baseline_quality_ratio": 1},
+    path = "/v1/ingestions/ingestion:evaluate"
+
+    assert client.post(path, headers={"Authorization": f"Bearer {'r' * 32}"}).status_code == 401
+    response = client.post(path, headers={"Authorization": f"Bearer {'w' * 32}"})
+    assert response.status_code == 200
+    assert response.json() == {"id": "ingestion", "status": "evaluated"}
+
+
+def test_no_route_answers_or_judges_a_staged_paper() -> None:
+    client = TestClient(create_app(Service(), "r" * 32, "w" * 32))
+
+    response = client.post(
+        "/v1/ingestions/ingestion:measure",
+        headers={"Authorization": f"Bearer {'w' * 32}"},
+        json={"questions": [{"question_id": "Q1", "text": "What changed?"}]},
     )
-    assert incomplete.status_code == 422
-    complete = client.post(
-        "/v1/ingestions/ingestion:evaluate",
-        headers=headers,
-        json={
-            "baseline_quality_ratio": 0.95,
-            "effective_citation_ratio": 1,
-            "unsupported_claim_delta": 0,
-        },
-    )
-    assert complete.status_code == 200
-    self_attested = client.post(
-        "/v1/ingestions/ingestion:evaluate",
-        headers=headers,
-        json={
-            "baseline_quality_ratio": 1,
-            "effective_citation_ratio": 1,
-            "unsupported_claim_delta": 0,
-            "source_canary_retrieved": True,
-        },
-    )
-    assert self_attested.status_code == 422
+    assert response.status_code == 405  # the path only reads as an ingestion id, which takes GET
 
 
 def test_staged_evaluation_context_requires_write_authority() -> None:
@@ -378,24 +364,6 @@ def test_document_delete_is_locked_suppressed_and_garbage_collected(monkeypatch,
     with FileLock(str(manifest_path.parent / "sync.lock"), timeout=0):
         with pytest.raises(RuntimeError, match="mutating job"):
             service.delete_document("demo", "missing")
-
-
-def test_staged_measurement_requires_write_authority_and_bounded_questions() -> None:
-    client = TestClient(create_app(Service(), "r" * 32, "w" * 32))
-    read_headers = {"Authorization": f"Bearer {'r' * 32}"}
-    write_headers = {"Authorization": f"Bearer {'w' * 32}"}
-    path = "/v1/ingestions/ingestion:measure"
-    body = {"questions": [{"question_id": "Q1", "text": "What changed?"}]}
-
-    assert client.post(path, headers=read_headers, json=body).status_code == 401
-    assert client.post(path, headers=write_headers, json={"questions": []}).status_code == 422
-    too_many = {"questions": [{"question_id": f"Q{i}", "text": "x"} for i in range(21)]}
-    assert client.post(path, headers=write_headers, json=too_many).status_code == 422
-    response = client.post(path, headers=write_headers, json=body)
-    assert response.status_code == 200
-    assert response.json()["questions"] == [
-        {"question_id": "Q1", "text": "What changed?", "category": "general"}
-    ]
 
 
 def _titled_service(titles):

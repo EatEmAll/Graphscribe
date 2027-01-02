@@ -70,30 +70,10 @@ class SubscriptionCliClient:
     timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS
 
 
-@dataclass
-class JudgeCommandClient:
-    """An external judge program, run once per call.
-
-    It reads one JSON request on stdin: ``system_instruction``, ``prompt`` and ``judge``, which is
-    null until a judge has answered. It writes one JSON reply on stdout: ``judge`` (``provider``,
-    ``model``, ``effort``), ``text`` and ``usage``, and exits nonzero with ``error`` instead of
-    ``text`` when no usable answer exists, which is not retried here. A request that names a judge is
-    answered by that judge or not at all. The program receives this process's environment and must itself limit what reaches
-    the model it calls.
-    """
-
-    command: tuple[str, ...]
-    timeout_seconds: float = DEFAULT_CLI_TIMEOUT_SECONDS
-    # The judge that answered first; later calls name it, so one client never mixes judges.
-    judge: dict[str, Any] | None = None
-
-
 @dataclass(frozen=True)
 class CliResponse:
     output_text: str
     usage: dict[str, Any] | None = None
-    # Who answered, when a judge command chose.
-    judge: dict[str, Any] | None = None
 
 
 def extract_response_text(response: Any) -> str:
@@ -160,9 +140,7 @@ def generate_json_payload(
         except Exception as exc:
             _log_call(*call, source=exc, error_type=type(exc).__name__)
             last_error = f"{type(exc).__name__}: {exc}"
-            # A judge command decides what is worth another try; its failure is not asked again.
-            final = client_name == "command"
-            if attempt < attempts and not final and (retry_on_exception is None or retry_on_exception(exc)):
+            if attempt < attempts and (retry_on_exception is None or retry_on_exception(exc)):
                 if retry_sleep_seconds > 0:
                     time.sleep(retry_sleep_seconds * attempt)
                 continue
@@ -217,9 +195,6 @@ def _log_call(
     path = os.environ.get("LLM_CALL_LOG")
     if not path:
         return
-    judge = getattr(source, "judge", None)
-    if judge:
-        client_name, model_name, reasoning_effort = judge["provider"], judge["model"], judge["effort"]
     record = {
         "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "client": client_name,
@@ -336,47 +311,7 @@ def _generate_structured_response(
             system_instruction=system_instruction,
             reasoning_effort=reasoning_effort,
         )
-    if normalized_client == "command":
-        if not isinstance(client, JudgeCommandClient):
-            raise TypeError("Expected a judge command client.")
-        return _generate_command_response(client, prompt=prompt, system_instruction=system_instruction)
     raise ValueError(f"Unsupported single-prompt client '{client_name}'.")
-
-
-def _generate_command_response(client: JudgeCommandClient, *, prompt: str, system_instruction: str) -> CliResponse:
-    request = {"system_instruction": system_instruction, "prompt": prompt, "judge": client.judge}
-    with _CLI_SLOTS:
-        try:
-            completed = subprocess.run(
-                list(client.command),
-                input=json.dumps(request),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=client.timeout_seconds,
-                check=False,
-                shell=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise TimeoutError(f"Judge command timed out after {client.timeout_seconds:g} seconds.") from exc
-    reply = parse_json_object(completed.stdout) or {}
-    judge = reply.get("judge")
-    if not (isinstance(judge, dict) and judge.get("provider") and judge.get("model") and "effort" in judge):
-        judge = None
-    usage = reply.get("usage") if isinstance(reply.get("usage"), dict) else None
-    text = reply.get("text")
-    if completed.returncode != 0 or judge is None or not isinstance(text, str):
-        reason = str(reply.get("error") or completed.stderr.strip() or "no usable reply")[-500:]
-        error = RuntimeError(f"Judge command exited with code {completed.returncode}: {reason}")
-        error.judge = judge
-        raise _with_usage(error, usage)
-    if client.judge is not None and judge != client.judge:
-        error = RuntimeError(f"Judge command answered as {judge} although {client.judge} was asked for.")
-        error.judge = judge
-        raise _with_usage(error, usage)
-    client.judge = judge
-    return CliResponse(output_text=text.strip(), usage=usage, judge=judge)
 
 
 def _generate_cli_response(
