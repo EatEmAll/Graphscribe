@@ -51,13 +51,13 @@ $env:NEO4J_DATABASE = "neo4j"
   --corpus-title research-corpus
 ```
 
-Use `--neo4j-password-env NAME` when different corpora use different credentials. The manifest stores `password_env` and connection metadata, never the password. REST, MCP, graph extraction, evaluation, and background sync resolve the same environment variable. Legacy corpus manifests containing a password are accepted with a warning and rewritten without it on the next save.
+Use `--neo4j-password-env NAME` when different corpora use different credentials. The manifest stores `password_env` and connection metadata, never the password. REST, MCP, evaluation, and background sync resolve the same environment variable. Legacy corpus manifests containing a password are accepted with a warning and rewritten without it on the next save.
 
 Before ingestion, the hosted preflight verifies database/write access, Neo4j version, the required uniqueness/range/full-text/vector schema, index readiness, and native query procedures. Corpus ingestion and retrieval do not require APOC. Use a fresh database or Aura instance for a v3 corpus when an existing legacy `Chunk.embedding` index has an incompatible name, dimension, or similarity function; the preflight fails rather than dropping existing schema.
 
 ## Verify a connection
 
-`scripts/check_corpus_connection.py` is the read-only smoke test for an existing corpus. It resolves the connection from the manifest exactly as REST, MCP, graph extraction, evaluation, and background sync do, so a passing check means those paths can reach the same database. It never writes, so it is safe to run against a production corpus at any time.
+`scripts/check_corpus_connection.py` is the read-only smoke test for an existing corpus. It resolves the connection from the manifest exactly as REST, MCP, evaluation, and background sync do, so a passing check means those paths can reach the same database. It never writes, so it is safe to run against a production corpus at any time.
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\check_corpus_connection.py `
@@ -70,20 +70,11 @@ Exit codes are `0` when the corpus node is present and both retrieval indexes ar
 
 Do not use `scripts/check_neo4j.py` for this. It reads the bare `NEO4J_URI`/`NEO4J_USERNAME`/`NEO4J_PASSWORD` variables and defaults to `bolt://localhost:7687`, so against a manifest-configured hosted corpus it either tests the wrong database or fails for the wrong reason.
 
-## Graph extraction
+## Stored concept graph
 
-Vector and full-text retrieval becomes active before graph extraction completes. Process pending parent chunks with:
+Search reads text only: vectors and keywords. Adding a source extracts no entities and links none, and no model is called. A corpus built by an earlier release keeps its `__Entity__` nodes and their links; they are not read by search. Only `scripts/export_corpus.py`, `scripts/consolidation/`, and the community build in `scripts/run_corpus_workflow.py` still use them.
 
-```powershell
-.\.venv\Scripts\python.exe scripts\process_graph_queue.py `
-  --manifest-path data\corpora\research-corpus\manifest.json `
-  --llm-routing-config config\llm-routing.json `
-  --limit 100
-```
-
-Graph extraction has no default model, so the routing file must configure `single_prompt.graph_extraction`: a model through `genai` or `openai` (set the API key it selects) or a `codex` or `claude` subscription CLI, or `{"client": "none"}` to link only the entity vocabulary's concepts. It may also configure `single_prompt.answer`.
-
-An extracted entity is labelled by its type, except that a type naming a corpus-schema label (`Document`, `Claim`, `Chunk`, `ParentChunk`, `Corpus`, `Community`, and the rest) is kept in `entity_type` and labelled `Entity`. A node named by its parent chunk's own id is dropped with its relationships. Entities written before this rule can be relabelled the same way with `scripts/repair_schema_entity_labels.py --manifest-path <manifest>`. Without flags it only prints the plan. `--apply --journal <path> --confirm-target "<neo4j-uri>|<database>"` relabels every such entity in one transaction and records each one's before and after state in the journal. `--revert` with the same journal restores the before state. Both refuse while the corpus sync lock is held and change only entities still in the state the journal expects.
+A stored entity whose type names a corpus-schema label (`Document`, `Claim`, `Chunk`, `ParentChunk`, `Corpus`, `Community`, and the rest) should keep the type in `entity_type` and be labelled `Entity`. Older entities can be relabelled that way with `scripts/repair_schema_entity_labels.py --manifest-path <manifest>`. Without flags it only prints the plan. `--apply --journal <path> --confirm-target "<neo4j-uri>|<database>"` relabels every such entity in one transaction and records each one's before and after state in the journal. `--revert` with the same journal restores the before state. Both refuse while the corpus sync lock is held and change only entities still in the state the journal expects.
 
 ## REST API
 
@@ -108,12 +99,12 @@ Key endpoints:
 
 Typed source-package ingestion uses the separate write token (`--write-token-path`):
 
-- `POST /v1/corpora/{key}/ingestions` stages a package. Staging embeds the parents and extracts the graph of that revision only, with the capacity-headroom guard; the revision stays invisible to active search.
-- `GET /v1/ingestions/{id}` and `GET /v1/ingestions/{id}/evaluation-context` report status and the measured graph, canary, and capacity metrics.
-- `POST /v1/ingestions/{id}:evaluate` takes no body. It passes a staged revision when every parent is stored with its text and embedding, its graph state is complete, and the database keeps 25% headroom. No model answers or judges anything. `:accept` activates a passing revision atomically.
+- `POST /v1/corpora/{key}/ingestions` stages a package. Staging stores the parents with their text and embeddings; the revision stays invisible to active search.
+- `GET /v1/ingestions/{id}` and `GET /v1/ingestions/{id}/evaluation-context` report status and the measured canary and capacity metrics.
+- `POST /v1/ingestions/{id}:evaluate` takes no body. It passes a staged revision when every parent is stored with its text and embedding and the database keeps 25% headroom. No model answers or judges anything. `:accept` activates a passing revision atomically.
 - `POST /v1/ingestions/{id}:rollback` retires a pre-acceptance revision and removes a `Document` left with no revision. Repeating it on a rolled-back ingestion reruns only that cleanup.
 
-Retrieval modes are `vector`, `lexical`, `hybrid`, and `graph_hybrid`. `graph_hybrid` is the default. These four are the only accepted values; any other `mode` is rejected with `Unsupported retrieval mode`. Evaluation output and prose elsewhere call `hybrid` "text-hybrid" to contrast it with `graph_hybrid`, but `hybrid` is the value the API accepts.
+Retrieval modes are `vector`, `lexical`, and `hybrid`, the default. Any other `mode` is rejected with `Unsupported retrieval mode`.
 
 Candidates carry `rrf_score`, `reranker_score`, and per-channel `channel_ranks` rather than a single `score` field. Rank on those; a bare `score` key is absent from search results.
 
@@ -124,18 +115,18 @@ Candidates carry `rrf_score`, `reranker_score`, and per-channel `channel_ranks` 
   --llm-routing-config config\llm-routing.json
 ```
 
-The stdio MCP exposes `corpus_list`, `corpus_get`, `corpus_search`, `corpus_answer`, `source_list`, `source_get`, `graph_neighbors`, and `sync_status`.
+The stdio MCP exposes `corpus_list`, `corpus_get`, `corpus_search`, `corpus_answer`, `source_list`, `source_get`, and `sync_status`.
 
 The MCP tools are shaped for agent clients with a 25K-token tool-result limit; each tool description states its payload size and recommended call pattern.
 
 - Lexical retrieval escapes Lucene query syntax, so any natural-language question is searched literally. A question with no searchable term skips the lexical channel instead of failing.
 - `corpus_search` returns each passage's text once, in `results[].text`, bounded by `max_passage_chars` (default 2000) and `max_total_chars` across all results (default 24000). `text_chars` and `text_truncated` report each cut and `omitted_results` counts results dropped by the total bound; `contexts` carry citation metadata without text. A default call returns about 40K characters, roughly 15K tokens. The REST `/search` response is unchanged and still carries full passage and context text.
 - `source_list` returns one page (`offset`, `limit` up to 100, default 50) of `source_key`, `document_id`, `title`, `source_uri`, and `status`, with the total matching count. `query` keeps sources whose title, source URI, source key, or document id contains it, ignoring case, so a client can check whether a titled source is present with one small call.
-- Start with `corpus_answer` for a cited answer, read supporting passages with a focused `corpus_search`, and explore entities with `graph_neighbors`. `corpus_get` returns the whole manifest, which grows with the corpus.
+- Start with `corpus_answer` for a cited answer, then read supporting passages with a focused `corpus_search`. `corpus_get` returns the whole manifest, which grows with the corpus.
 
 ## Evaluation
 
-Compare vector/full-text retrieval against graph-enhanced retrieval with a fixed question set:
+Score cited answers on a fixed question set:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\run_corpus_evaluation.py `
@@ -143,7 +134,7 @@ Compare vector/full-text retrieval against graph-enhanced retrieval with a fixed
   --questions-file evaluation_questions.json
 ```
 
-The evaluator records both answers, deterministic citation-validity metrics, a four-factor judge, unsupported-claim counts, and condition winners. Omit `--questions-file` to generate eight primary and two reserve questions from retrieved corpus evidence. A supplied question file contains either a JSON list or `{ "questions": [...] }` with `text`, optional `question_id`, and optional `reserve`.
+The evaluator records each answer, deterministic citation-validity metrics, a four-factor judge, and unsupported-claim counts. `scripts/validate_compact_evaluation.py` gates one report against another. Omit `--questions-file` to generate eight primary and two reserve questions from retrieved corpus evidence. A supplied question file contains either a JSON list or `{ "questions": [...] }` with `text`, optional `question_id`, and optional `reserve`.
 
 ### Evaluation judge
 
@@ -155,9 +146,7 @@ The evaluator records both answers, deterministic citation-validity metrics, a f
 - A revision becomes active only after all expected child embeddings are present.
 - Failed updates retain the previous active revision.
 - Sync and delete operations share a per-corpus file lock, including direct CLI runs, so manifest and Neo4j mutations cannot overlap.
-- Graph extraction may be retried independently.
-- Extracted graph relationships retain parent-chunk provenance; retired revision relationships are excluded from retrieval and removed by garbage collection.
-- Removed files are deactivated before inactive revisions and their graph provenance are garbage-collected.
+- Removed files are deactivated before inactive revisions are garbage-collected, with any stored relationships only they supported.
 - REST deletion also suppresses that source key, preventing a still-present file or YouTube declaration from being re-ingested. Remove the key from `suppressed_sources` in the manifest to enable it again.
 - An embedding-model fingerprint change requires a blue-green rebuild.
 - An update cannot change the corpus key or Neo4j runtime in place; use a separate export directory for blue-green migration.
@@ -223,7 +212,7 @@ Prepare fixed query JSON and run the benchmark once at each staged corpus size:
   --output reports\scale-100k.json
 ```
 
-Repeat with `--stage 1m` and `--stage 5m`. The report records actual active document, parent, and child counts plus throughput and min/p50/p95/p99/max latency for both `hybrid` and `graph_hybrid`. Treat the stage label as descriptive and verify the recorded `child_chunks` count before accepting the run.
+Repeat with `--stage 1m` and `--stage 5m`. The report records actual active document, parent, and child counts plus throughput and min/p50/p95/p99/max latency for each mode in `--modes` (default `hybrid`). Treat the stage label as descriptive and verify the recorded `child_chunks` count before accepting the run.
 
 ## Known constraints
 

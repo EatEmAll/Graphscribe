@@ -99,9 +99,8 @@ class CorpusService:
         entry = self.registry.get(key)
         request = SearchRequest(
             query=str(payload["query"]),
-            mode=str(payload.get("mode") or "graph_hybrid"),
+            mode=str(payload.get("mode") or "hybrid"),
             top_k=int(payload.get("top_k") or 12),
-            graph_hops=int(payload.get("graph_hops") or 1),
             include_diagnostics=bool(payload.get("include_diagnostics", False)),
             filters=dict(payload.get("filters") or {}),
         )
@@ -129,20 +128,9 @@ class CorpusService:
             else []
         )
         contextualized = contextualize_question(question, history)
-        mode = str(payload.get("mode") or "graph_hybrid")
-        if mode == "global":
-            result = self.runtimes.get_community_answerer(entry).global_answer(contextualized)
-        elif mode == "drift":
-            result = self.runtimes.get_community_answerer(entry).drift_answer(
-                contextualized,
-                graph_hops=int(payload.get("graph_hops") or 1),
-            )
-        else:
-            result = self.runtimes.get_answerer(entry).answer(
-                contextualized,
-                mode=mode,
-                graph_hops=int(payload.get("graph_hops") or 1),
-            )
+        result = self.runtimes.get_answerer(entry).answer(
+            contextualized, mode=str(payload.get("mode") or "hybrid")
+        )
         if conversation_id and self.conversations:
             self.conversations.append_exchange(
                 conversation_id,
@@ -156,7 +144,7 @@ class CorpusService:
         return result
 
     def answer_stream(self, key: str, payload: dict[str, Any]):
-        yield {"event": "started", "data": {"mode": str(payload.get("mode") or "graph_hybrid")}}
+        yield {"event": "started", "data": {"mode": str(payload.get("mode") or "hybrid")}}
         result = self.answer(key, payload)
         for chunk in _text_chunks(str(result.get("answer") or "")):
             yield {"event": "answer_delta", "data": {"text": chunk}}
@@ -266,10 +254,6 @@ class CorpusService:
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         return asdict(self.jobs.get(job_id))
-
-    def graph_neighbors(self, key: str, entity_id: str, hops: int = 1, limit: int = 50) -> list[dict[str, Any]]:
-        entry = self.registry.get(key)
-        return self.runtimes.get(entry).backend.graph_neighbors(entity_id, hops, limit)
 
     def close(self) -> None:
         self.jobs.close()

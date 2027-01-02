@@ -52,7 +52,7 @@ def test_reconciliation_builds_active_and_legacy_only_without_guessing_urls(tmp_
     live = [{"id": row["source_id"], "title": row["title"], "type": row["source_type"]} for row in old]
     canonical = [
         {"source_id": row["source_id"], "document_id": f"doc-{index}", "title": row["title"],
-         "checksum": row["sha256"], "vector_ready": True, "graph_ready": True}
+         "checksum": row["sha256"], "vector_ready": True}
         for index, row in enumerate(old[:237])
     ]
     legacy = [{"source_id": row["source_id"], "document_id": f"legacy-{index}"} for index, row in enumerate(old)]

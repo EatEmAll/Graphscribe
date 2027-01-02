@@ -5,7 +5,7 @@ The staged-ingestion gate compares a preview with an active corpus, so it cannot
 one. This command builds the new corpus manifest from a template manifest's embedding, retrieval,
 execution, graph, and community settings, refuses the template's own database and any database
 that already holds a node, creates the parent schema and the Corpus node, and adds each
-content-addressed source package. Graph extraction stays with ``process_graph_queue.py``.
+content-addressed source package.
 """
 
 from __future__ import annotations

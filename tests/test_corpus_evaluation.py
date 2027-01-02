@@ -32,10 +32,10 @@ def test_load_questions_accepts_wrapped_payload(tmp_path) -> None:
     assert questions[0].text == "Question?"
 
 
-def test_evaluation_compares_text_and_graph_hybrid() -> None:
+def test_evaluation_scores_hybrid_answers() -> None:
     report = evaluate(Service(), "demo", [EvaluationQuestion("Q1", "Question?")])
-    assert report["conditions"] == ["hybrid", "graph_hybrid"]
-    assert report["summary"]["mean_citation_validity"] == {"hybrid": 1.0, "graph_hybrid": 1.0}
+    assert report["conditions"] == ["hybrid"]
+    assert report["summary"]["mean_citation_validity"] == {"hybrid": 1.0}
 
 
 def test_evaluation_checkpoints_and_resumes_completed_questions(tmp_path) -> None:

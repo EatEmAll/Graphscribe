@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-import re
 from collections import defaultdict
 from dataclasses import asdict
 from typing import Any, Iterable, Sequence
@@ -65,24 +63,19 @@ OPTIONS {{indexConfig: {{`vector.dimensions`: {int(dimension)}, `vector.similari
 """.strip()
 
 
-# Labels of the corpus schema. An extracted entity typed like one keeps its type in entity_type but is
-# labelled Entity, so it can neither collide with a schema node's unique id nor pose as a schema node.
+# Labels of the corpus schema. A stored entity never carries one of them, so it can neither collide with
+# a schema node's unique id nor pose as a schema node.
 SCHEMA_LABELS = frozenset({
     "Chunk", "Claim", "Community", "CommunityBuild", "CommunityFinding", "CommunityReport", "Corpus",
     "CorpusSource", "Document", "DocumentRevision", "ParentChunk",
 })
 
 
-def _entity_label(entity_type: str) -> str:
-    label = _cypher_identifier(entity_type, "Entity")
-    return "Entity" if label in SCHEMA_LABELS else label
-
-
 def plan_schema_label_repair(tx) -> list[dict[str, Any]]:
     """Read the entities that carry a corpus-schema label and the state the repair gives each.
 
     The repair removes the schema labels, labels the entity Entity when no other type label is left,
-    and keeps the removed type in entity_type when the entity had none, as persist_parent_graph does.
+    and keeps the removed type in entity_type when the entity had none.
     """
     entries = []
     for row in tx.run(
@@ -152,41 +145,6 @@ def transition_entity_labels(tx, entries: Sequence[dict[str, Any]], source: str,
     ).consume()
     if (written := states()) != {entry["id"]: entry[target] for entry in entries}:
         raise RuntimeError(f"Entities did not reach their {target} state: {written}")
-
-
-def _cypher_identifier(value: str, fallback: str) -> str:
-    normalized = re.sub(r"[^A-Za-z0-9_]+", "_", value).strip("_")
-    if not normalized:
-        normalized = fallback
-    if normalized[0].isdigit():
-        normalized = f"{fallback}_{normalized}"
-    return normalized[:100]
-
-
-def _property_kind(value: Any) -> str | None:
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, (int, float)):
-        return "number"
-    if isinstance(value, str):
-        return "string"
-    return None
-
-
-def _neo4j_properties(properties: Any) -> dict[str, Any]:
-    """Keep primitives and homogeneous primitive lists; JSON-encode any other extracted value.
-
-    Neo4j rejects maps and mixed or nested lists as property values, so encoding them keeps the
-    extracted content instead of failing the whole parent.
-    """
-    stored: dict[str, Any] = {}
-    for key, value in dict(properties or {}).items():
-        kinds = {_property_kind(item) for item in value} if isinstance(value, list) else set()
-        if value is None or _property_kind(value) or (isinstance(value, list) and len(kinds) <= 1 and None not in kinds):
-            stored[str(key)] = value
-        else:
-            stored[str(key)] = json.dumps(value, ensure_ascii=False, sort_keys=True)
-    return stored
 
 
 class Neo4jCorpusStore:
@@ -309,7 +267,6 @@ class Neo4jCorpusStore:
                     revision.extractor_version = $extractor_version,
                     revision.status = 'BUILDING',
                     revision.vector_ready = false,
-                    revision.graph_ready = false,
                     revision.created_at = datetime()
                 MERGE (document)-[:HAS_REVISION]->(revision)
                 """,
@@ -357,7 +314,6 @@ class Neo4jCorpusStore:
                     UNWIND $rows AS row
                     MERGE (parent:ParentChunk {id: row.id})
                     SET parent += row
-                    SET parent.graph_status = 'PENDING', parent.graph_attempts = 0
                     MERGE (revision)-[:HAS_PARENT]->(parent)
                     """,
                     revision_id=document.revision_id,
@@ -443,7 +399,6 @@ class Neo4jCorpusStore:
                     revision.language = $language,
                     revision.status = 'BUILDING',
                     revision.vector_ready = false,
-                    revision.graph_ready = false,
                     revision.retrieval_unit = 'parent',
                     revision.created_at = datetime()
                 MERGE (document)-[:HAS_REVISION]->(revision)
@@ -482,9 +437,7 @@ class Neo4jCorpusStore:
                     MATCH (revision:DocumentRevision {id: $revision_id})
                     UNWIND $rows AS row
                     MERGE (parent:ParentChunk {id: row.id})
-                    SET parent += row,
-                        parent.graph_status = 'PENDING',
-                        parent.graph_attempts = 0
+                    SET parent += row
                     MERGE (revision)-[:HAS_PARENT]->(parent)
                     """,
                     revision_id=document.revision_id,
@@ -593,11 +546,8 @@ class Neo4jCorpusStore:
                       (revision:DocumentRevision {id: $revision_id})
                 OPTIONAL MATCH (revision)-[:HAS_PARENT]->(parent:ParentChunk)
                 RETURN revision.status AS status, revision.vector_ready AS vector_ready,
-                       revision.graph_ready AS graph_ready, count(parent) AS parent_count,
-                       count(CASE WHEN parent.graph_status = 'COMPLETED' THEN 1 END)
-                           AS completed_parents,
-                       count(CASE WHEN parent.graph_status = 'COMPLETED'
-                                        AND parent.embedding IS NOT NULL
+                       count(parent) AS parent_count,
+                       count(CASE WHEN parent.embedding IS NOT NULL
                                         AND trim(coalesce(parent.text, '')) <> ''
                                   THEN 1 END) AS retrievable_parents,
                        EXISTS { MATCH (document)-[:ACTIVE_REVISION]->(revision) } AS is_active
@@ -606,27 +556,6 @@ class Neo4jCorpusStore:
                 revision_id=revision_id,
             ).single()
             return dict(row) if row else None
-
-    def staged_revision_failures(
-        self, document_id: str, revision_id: str
-    ) -> list[dict[str, Any]]:
-        """Return exact-revision parent failures for write-authority diagnosis."""
-        with self._session() as session:
-            rows = session.run(
-                """
-                MATCH (document:Document {id: $document_id})-[:HAS_REVISION]->
-                      (revision:DocumentRevision {id: $revision_id})-[:HAS_PARENT]->
-                      (parent:ParentChunk)
-                WHERE parent.graph_status = 'FAILED'
-                RETURN parent.id AS parent_id,
-                       coalesce(parent.graph_attempts, 0) AS attempts,
-                       coalesce(parent.graph_error, '') AS graph_error
-                ORDER BY parent.position, parent.id
-                """,
-                document_id=document_id,
-                revision_id=revision_id,
-            )
-            return [dict(row) for row in rows]
 
     def capacity_counts(self) -> dict[str, int]:
         """Return database-wide counts used by the hosted-capacity gate."""
@@ -749,8 +678,7 @@ class Neo4jCorpusStore:
                 WITH document, revision, count(parent) AS actual,
                      count(parent.embedding) AS embedded
                 WHERE actual = $expected AND embedded = $expected
-                  AND (NOT $require_staged OR
-                       (revision.status = 'STAGED' AND revision.graph_ready = true))
+                  AND (NOT $require_staged OR revision.status = 'STAGED')
                 OPTIONAL MATCH (document)-[old:ACTIVE_REVISION]->(previous:DocumentRevision)
                 DELETE old
                 FOREACH (_ IN CASE WHEN previous IS NULL THEN [] ELSE [1] END |
@@ -819,7 +747,6 @@ class Neo4jCorpusStore:
                 RETURN revision.id AS revision_id, revision.checksum AS checksum,
                        revision.extractor AS extractor,
                        revision.extractor_version AS extractor_version,
-                       revision.graph_ready AS graph_ready,
                        document.source_type AS source_type, document.source_uri AS source_uri,
                        document.relative_path AS relative_path, document.title AS title,
                        document.language AS language
@@ -852,256 +779,6 @@ class Neo4jCorpusStore:
                 raise RuntimeError(
                     f"Revision activation failed because stored chunk count did not equal {expected_chunks}."
                 )
-
-    def mark_graph_ready(self, revision_id: str) -> None:
-        with self._session() as session:
-            session.run(
-                "MATCH (revision:DocumentRevision {id: $revision_id}) SET revision.graph_ready = true",
-                revision_id=revision_id,
-            ).consume()
-
-    def pending_graph_parents(
-        self, limit: int = 100, *, revision_id: str | None = None
-    ) -> list[dict[str, Any]]:
-        scope = (
-            "MATCH (:Corpus {id: $corpus_id})-[:HAS_DOCUMENT]->(:Document)-[:HAS_REVISION]->"
-            "(revision:DocumentRevision)-[:HAS_PARENT]->(parent:ParentChunk)"
-            if self.corpus_id
-            else "MATCH (revision:DocumentRevision)-[:HAS_PARENT]->(parent:ParentChunk)"
-        )
-        with self._session() as session:
-            rows = session.run(
-                f"""
-                {scope}
-                WHERE revision.vector_ready = true AND revision.graph_ready = false
-                  AND ($revision_id IS NULL OR revision.id = $revision_id)
-                  AND parent.graph_status IN ['PENDING', 'FAILED', 'PROVISIONAL']
-                OPTIONAL MATCH (parent)-[:HAS_CHILD]->(chunk:Chunk)
-                RETURN revision.id AS revision_id, parent.id AS parent_id, parent.text AS text,
-                       collect(chunk.id) AS child_ids, parent.graph_status AS graph_status,
-                       revision.created_at AS revision_created_at, parent.position AS parent_position
-                ORDER BY CASE graph_status WHEN 'PENDING' THEN 0 WHEN 'FAILED' THEN 1 ELSE 2 END,
-                         revision_created_at, parent_position
-                LIMIT $limit
-                """,
-                limit=limit,
-                corpus_id=self.corpus_id,
-                revision_id=revision_id,
-            )
-            return [dict(row) for row in rows]
-
-    def persist_parent_graph(
-        self,
-        parent_id: str,
-        child_ids: Sequence[str],
-        graph_document: Any,
-        revision_id: str | None = None,
-        extraction_state: str = "VERIFIED",
-        vocabulary_fingerprint: str | None = None,
-        extraction_skipped: bool = False,
-    ) -> None:
-        if extraction_state not in {"VERIFIED", "PROVISIONAL"}:
-            raise ValueError("extraction_state must be VERIFIED or PROVISIONAL.")
-        # An extracted ``id`` property names the entity. Writing it as a property would rename a
-        # newly created node onto an existing entity's id and violate the uniqueness constraint,
-        # so it becomes the merge key instead and the node merges into that entity.
-        node_rows = []
-        entity_ids: dict[str, str] = {}
-        for node in graph_document.nodes:
-            properties = dict(getattr(node, "properties", None) or {})
-            named_id = properties.pop("id", None)
-            entity_id = named_id.strip() if isinstance(named_id, str) and named_id.strip() else str(node.id)
-            entity_ids[str(node.id)] = entity_id
-            if entity_id == parent_id:
-                # The parent chunk itself, not an entity it mentions: drop it and its relationships.
-                continue
-            node_rows.append(
-                {
-                    "id": entity_id,
-                    "type": str(node.type or "Entity"),
-                    "properties": _neo4j_properties(properties),
-                }
-            )
-        relationship_rows = []
-        for relationship in graph_document.relationships:
-            source_id = entity_ids.get(str(relationship.source.id), str(relationship.source.id))
-            target_id = entity_ids.get(str(relationship.target.id), str(relationship.target.id))
-            if source_id == target_id or parent_id in (source_id, target_id):
-                continue
-            relationship_rows.append(
-                {
-                    "source_id": source_id,
-                    "target_id": target_id,
-                    "type": str(relationship.type or "RELATED_TO"),
-                    "properties": _neo4j_properties(getattr(relationship, "properties", None)),
-                }
-            )
-        nodes_by_label: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for row in node_rows:
-            nodes_by_label[_entity_label(row["type"])].append(row)
-        relationships_by_type: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for row in relationship_rows:
-            relationships_by_type[_cypher_identifier(row["type"], "RELATED_TO")].append(row)
-        # One transaction, so a failed write keeps the parent's earlier mentions.
-        with self._session() as session, session.begin_transaction() as tx:
-            tx.run(
-                """
-                MATCH (parent:ParentChunk {id: $parent_id})-[mention:HAS_ENTITY]->()
-                DELETE mention
-                """,
-                parent_id=parent_id,
-            ).consume()
-            tx.run(
-                """
-                MATCH ()-[relation]->()
-                WHERE $parent_id IN coalesce(relation.source_parent_ids, [])
-                SET relation.source_parent_ids = [id IN relation.source_parent_ids WHERE id <> $parent_id]
-                SET relation.provisional_parent_ids = [
-                    id IN coalesce(relation.provisional_parent_ids, []) WHERE id <> $parent_id
-                ]
-                WITH collect(DISTINCT relation) AS relations
-                FOREACH (relation IN [
-                    item IN relations
-                    WHERE size(item.source_parent_ids) = 0
-                      AND item.created_in_revision = $revision_id
-                ] | DELETE relation)
-                """,
-                parent_id=parent_id,
-                revision_id=revision_id,
-            ).consume()
-            for label, rows in nodes_by_label.items():
-                tx.run(
-                    f"""
-                    UNWIND $nodes AS row
-                    MERGE (node:__Entity__ {{id: row.id}})
-                    ON CREATE SET node:{label},
-                                  node += row.properties,
-                                  node.entity_type = row.type,
-                                  node.created_in_revision = $revision_id,
-                                  node.created_at = datetime()
-                    SET node.last_seen_revision = $revision_id
-                    """,
-                    nodes=rows,
-                    revision_id=revision_id,
-                ).consume()
-            for relationship_type, rows in relationships_by_type.items():
-                tx.run(
-                    f"""
-                    UNWIND $relationships AS row
-                    MATCH (source:__Entity__ {{id: row.source_id}})
-                    MATCH (target:__Entity__ {{id: row.target_id}})
-                    MERGE (source)-[rel:{relationship_type}]->(target)
-                    ON CREATE SET rel += row.properties,
-                                  rel.extracted_type = row.type,
-                                  rel.created_in_revision = $revision_id
-                    SET rel.source_parent_ids = CASE
-                            WHEN $parent_id IN coalesce(rel.source_parent_ids, []) THEN rel.source_parent_ids
-                            ELSE coalesce(rel.source_parent_ids, []) + [$parent_id]
-                        END,
-                        rel.provisional_parent_ids = CASE
-                            WHEN $extraction_state = 'PROVISIONAL'
-                                 AND NOT $parent_id IN coalesce(rel.provisional_parent_ids, [])
-                            THEN coalesce(rel.provisional_parent_ids, []) + [$parent_id]
-                            WHEN $extraction_state = 'VERIFIED'
-                            THEN [id IN coalesce(rel.provisional_parent_ids, []) WHERE id <> $parent_id]
-                            ELSE coalesce(rel.provisional_parent_ids, [])
-                        END
-                    """,
-                    relationships=rows,
-                    parent_id=parent_id,
-                    revision_id=revision_id,
-                    extraction_state=extraction_state,
-                ).consume()
-            tx.run(
-                """
-                MATCH (parent:ParentChunk {id: $parent_id})
-                UNWIND $entity_ids AS entity_id
-                MATCH (entity:__Entity__ {id: entity_id})
-                MERGE (parent)-[mention:HAS_ENTITY]->(entity)
-                SET mention.extraction_scope = 'parent', mention.extraction_state = $extraction_state
-                """,
-                parent_id=parent_id,
-                entity_ids=list(dict.fromkeys(row["id"] for row in node_rows)),
-                extraction_state=extraction_state,
-            ).consume()
-            tx.run(
-                "MATCH (parent:ParentChunk {id: $parent_id}) "
-                "SET parent.graph_status = CASE WHEN $extraction_state = 'PROVISIONAL' "
-                "THEN 'PROVISIONAL' ELSE 'COMPLETED' END, parent.graph_error = null, "
-                "parent.graph_extraction_state = $extraction_state, "
-                "parent.graph_vocabulary_fingerprint = $vocabulary_fingerprint, "
-                # Null removes the property, so a later model extraction clears the mark.
-                "parent.graph_extraction_skipped = $extraction_skipped",
-                parent_id=parent_id,
-                extraction_state=extraction_state,
-                vocabulary_fingerprint=vocabulary_fingerprint,
-                extraction_skipped=True if extraction_skipped else None,
-            ).consume()
-
-    def vocabulary_graph_parents(
-        self, mention_pattern: str, vocabulary_fingerprint: str, limit: int = 100
-    ) -> list[dict[str, Any]]:
-        """Active parents whose text matches the vocabulary and was not extracted with it."""
-        if not self.corpus_id:
-            raise ValueError("Vocabulary backfill requires a corpus-scoped store.")
-        with self._session() as session:
-            rows = session.run(
-                """
-                MATCH (:Corpus {id: $corpus_id})-[:HAS_DOCUMENT]->(:Document)-[:ACTIVE_REVISION]->
-                      (revision:DocumentRevision)-[:HAS_PARENT]->(parent:ParentChunk)
-                WHERE coalesce(parent.graph_vocabulary_fingerprint, '') <> $vocabulary_fingerprint
-                  AND parent.text =~ $mention_pattern
-                WITH revision, parent
-                ORDER BY revision.id, parent.position, parent.id
-                LIMIT $limit
-                OPTIONAL MATCH (parent)-[:HAS_CHILD]->(chunk:Chunk)
-                RETURN revision.id AS revision_id, parent.id AS parent_id, parent.text AS text,
-                       collect(chunk.id) AS child_ids
-                ORDER BY revision_id, parent_id
-                """,
-                corpus_id=self.corpus_id,
-                mention_pattern=mention_pattern,
-                vocabulary_fingerprint=vocabulary_fingerprint,
-                limit=limit,
-            )
-            return [dict(row) for row in rows]
-
-    def vocabulary_coverage(self, vocabulary: Any) -> list[dict[str, Any]]:
-        """Per concept: active parents mentioning it and those linked to its canonical entity."""
-        if not self.corpus_id:
-            raise ValueError("Vocabulary coverage requires a corpus-scoped store.")
-        rows: list[dict[str, Any]] = []
-        with self._session() as session:
-            for concept in vocabulary.concepts:
-                row = session.run(
-                    """
-                    MATCH (:Corpus {id: $corpus_id})-[:HAS_DOCUMENT]->(:Document)-[:ACTIVE_REVISION]->
-                          (:DocumentRevision)-[:HAS_PARENT]->(parent:ParentChunk)
-                    WITH parent, parent.text =~ $pattern AS mentioned,
-                         EXISTS { MATCH (parent)-[:HAS_ENTITY]->(:__Entity__ {id: $entity_id}) } AS linked
-                    WHERE mentioned OR linked
-                    RETURN count(CASE WHEN mentioned THEN 1 END) AS mentioning_parents,
-                           count(CASE WHEN linked THEN 1 END) AS linked_parents,
-                           count(CASE WHEN mentioned AND linked THEN 1 END) AS covered_parents
-                    """,
-                    corpus_id=self.corpus_id,
-                    pattern="(?is).*" + concept.pattern + ".*",
-                    entity_id=concept.id,
-                ).single()
-                rows.append({"concept": concept.id, **dict(row)})
-        return rows
-
-    def fail_parent_graph(self, parent_id: str, message: str) -> None:
-        with self._session() as session:
-            session.run(
-                """
-                MATCH (parent:ParentChunk {id: $parent_id})
-                SET parent.graph_status = 'FAILED', parent.graph_error = $message,
-                    parent.graph_attempts = coalesce(parent.graph_attempts, 0) + 1
-                """,
-                parent_id=parent_id,
-                message=message[:2000],
-            ).consume()
 
     def pending_claim_parents(
         self,
@@ -1203,31 +880,6 @@ class Neo4jCorpusStore:
                 parent_id=parent_id,
                 message=message[:2000],
             ).consume()
-
-    def finalize_graph_revisions(self, revision_id: str | None = None) -> int:
-        scope = (
-            "MATCH (:Corpus {id: $corpus_id})-[:HAS_DOCUMENT]->(:Document)-[:HAS_REVISION]->"
-            "(revision:DocumentRevision)"
-            if self.corpus_id
-            else "MATCH (revision:DocumentRevision)"
-        )
-        with self._session() as session:
-            row = session.run(
-                f"""
-                {scope}
-                WHERE revision.vector_ready = true AND revision.graph_ready = false
-                  AND ($revision_id IS NULL OR revision.id = $revision_id)
-                  AND NOT EXISTS {{
-                    MATCH (revision)-[:HAS_PARENT]->(parent:ParentChunk)
-                    WHERE parent.graph_status <> 'COMPLETED'
-                  }}
-                SET revision.graph_ready = true
-                RETURN count(revision) AS count
-                """,
-                corpus_id=self.corpus_id,
-                revision_id=revision_id,
-            ).single()
-            return int(row["count"]) if row else 0
 
     def deactivate_document(self, document_id: str) -> None:
         with self._session() as session:

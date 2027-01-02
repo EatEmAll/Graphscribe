@@ -1,12 +1,12 @@
 # Graphscribe
 
-`graphscribe` is a self-hosted corpus ingestion, vector RAG, and GraphRAG pipeline built on Neo4j. Its primary v3 workflow ingests local text, Markdown, PDF, and YouTube transcripts without NotebookLM, creates hierarchical retrieval chunks and native Neo4j vector/full-text indexes, extracts a knowledge graph, and exposes cited research through REST and MCP.
+`graphscribe` is a self-hosted corpus ingestion and cited-retrieval pipeline built on Neo4j. Its primary v3 workflow ingests local text, Markdown, PDF, and YouTube transcripts without NotebookLM, creates hierarchical retrieval chunks and native Neo4j vector/full-text indexes, and exposes cited research through REST and MCP.
 
 See [Local Neo4j Corpus RAG](docs/LOCAL_CORPUS_RAG.md) for the primary setup, migration, API, MCP, and operations guide.
 
-For routine additions to an Aura-authoritative compact parent-vector corpus, the `update-aura-compact-corpus` skill drives a revision-scoped workflow that updates parent embeddings and graph evidence without rerunning full consolidation.
+For routine additions to an Aura-authoritative compact parent-vector corpus, the `update-aura-compact-corpus` skill drives a revision-scoped workflow that updates parent embeddings without a full rebuild.
 
-To seed a new compact corpus from content-addressed source packages, for example to rebuild a projection into a fresh database, run `scripts/bootstrap_compact_corpus.py` and then `scripts/process_graph_queue.py`. The bootstrap copies a template manifest's settings under a new corpus key and writes them to a new target manifest. It refuses the template's own database and any database that already holds a node.
+To seed a new compact corpus from content-addressed source packages, for example to rebuild a projection into a fresh database, run `scripts/bootstrap_compact_corpus.py`. The bootstrap copies a template manifest's settings under a new corpus key and writes them to a new target manifest. It refuses the template's own database and any database that already holds a node.
 
 ## Primary Local Pipeline
 
@@ -15,9 +15,7 @@ flowchart LR
     A["TXT / Markdown / PDF / YouTube"] --> B["Canonical structured documents"]
     B --> C["Parent and MiniLM-safe child chunks"]
     C --> D["Neo4j vector and full-text indexes"]
-    C --> E["Parent-based graph extraction"]
     D --> F["Hybrid retrieval and reranking"]
-    E --> F
     F --> G["REST / MCP cited answers"]
 ```
 
@@ -31,7 +29,7 @@ Quick start:
 .\.venv\Scripts\python.exe scripts\serve_corpus_api.py
 ```
 
-Check an existing corpus before using it. `scripts/check_corpus_connection.py` is read-only and resolves the connection from the manifest the same way REST, MCP, extraction, and sync do:
+Check an existing corpus before using it. `scripts/check_corpus_connection.py` is read-only and resolves the connection from the manifest the same way REST, MCP, and sync do:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\check_corpus_connection.py `
@@ -56,18 +54,18 @@ The default local graph-build embedding is `sentence-transformer` with `all-Mini
 | `claude` | Claude subscription login (`claude auth login`) | Subscription-backed single-prompt roles; the CLI is invoked non-interactively with tools disabled and structured JSON output | Claude Code CLI |
 | `sentence-transformer` | None | Default local graph-build embeddings, or whenever local embeddings are selected explicitly | `sentence-transformers`, `langchain-huggingface` |
 
-Graph extraction has no default model: set `single_prompt.graph_extraction` in the routing config. `{"client": "none"}` skips model extraction: sections link only the entity vocabulary's concepts and their `ParentChunk` nodes carry `graph_extraction_skipped`. The evaluation judge defaults to `gpt-6-luna` at medium effort through `codex`. Set `LLM_CALL_LOG` to a file to record each model call's client, model, effort and token use.
+Adding a source calls no model. The evaluation judge defaults to `gpt-6-luna` at medium effort through `codex`. Set `LLM_CALL_LOG` to a file to record each model call's client, model, effort and token use.
 
 Set `reasoning_effort` to `low`, `medium`, `high`, or `xhigh` on a Codex single-prompt role; Claude supports `low`, `medium`, or `high`.
 
-The bundled `neo4j-corpus-deep-research` workflow is packaged for `.claude`, `.opencode`, and `.codex`. It alternates cited local corpus retrieval with Neo4j neighborhood expansion, keeps only source-verifiable branches, and stops when additional loops stop adding signal.
+The bundled `neo4j-corpus-deep-research` workflow is packaged for `.claude`, `.opencode`, and `.codex`. It turns what a cited answer names into focused follow-up searches, keeps only source-verifiable branches, and stops when additional loops stop adding signal.
 
 ## MCP Tooling & Agent Skills
 
-- Local corpus MCP (`scripts/serve_corpus_mcp.py`): cited corpus search, answers, source metadata, graph neighborhoods, and sync status
+- Local corpus MCP (`scripts/serve_corpus_mcp.py`): cited corpus search, answers, source metadata, and sync status
 - [`neo4j`](https://github.com/neo4j-contrib/mcp-neo4j): schema reads and Cypher exploration
 
-The bundled deep-research packages use the local corpus MCP and optionally the Neo4j MCP:
+The bundled deep-research packages use the local corpus MCP:
 
 - `.codex/skills/neo4j-corpus-deep-research/`
 - `.claude/agents/neo4j-corpus-deep-research.md`
@@ -75,21 +73,19 @@ The bundled deep-research packages use the local corpus MCP and optionally the N
 
 What the provided skill does:
 
-- treats cited corpus retrieval as the high-context reader and Neo4j as the topology explorer
 - starts from a grounded answer, extracts concrete entities, concepts, aliases, and open questions
-- expands the strongest seeds through graph neighborhoods, then turns the best graph findings into tighter corpus follow-ups
-- scores candidate branches for relevance, novelty, graph support, and explainability, and stops when the loop stops adding signal
+- turns the strongest seeds into tighter corpus follow-ups
+- scores candidate branches for relevance, novelty, and source support, and stops when the loop stops adding signal
 
 Example use:
 
 ```text
-Use the bundled neo4j-corpus-deep-research skill against corpus "my-corpus"
-and its connected Neo4j graph. Research this question: "Which methods connect graph-based
+Use the bundled neo4j-corpus-deep-research skill against corpus "my-corpus". Research this question: "Which methods connect graph-based
 retrieval with hallucination control in this corpus?" Use a 3-iteration loop budget and
 return the full skill output.
 ```
 
-In practice, that workflow queries the local corpus for an initial cited answer, extracts high-signal seeds, probes Neo4j for neighborhoods and bridge concepts, revalidates graph discoveries against source chunks, and returns a structured report with the final answer, iteration log, accepted/rejected branches, stop reason, and self-critique.
+In practice, that workflow queries the local corpus for an initial cited answer, extracts high-signal seeds, follows them with focused searches, checks each finding against source passages, and returns a structured report with the final answer, iteration log, accepted/rejected branches, stop reason, and self-critique.
 
 ## Repo Layout And Overlay
 

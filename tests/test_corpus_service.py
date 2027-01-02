@@ -52,7 +52,7 @@ class Service:
     def get_ingestion_evaluation_context(self, ingestion_id):
         return {
             "id": ingestion_id,
-            "schema_version": "graphscribe-staged-evaluation-context-v1",
+            "schema_version": "graphscribe-staged-evaluation-context-v2",
         }
 
     def evaluate_ingestion(self, ingestion_id):
@@ -85,10 +85,6 @@ class Service:
 
     def close(self):
         return None
-
-    def graph_neighbors(self, key, entity_id, hops=1, limit=50):
-        return []
-
 
 def test_api_requires_token_except_health() -> None:
     client = TestClient(create_app(Service(), "x" * 32))
@@ -211,22 +207,8 @@ def test_staged_evaluation_context_requires_write_authority() -> None:
     assert response.status_code == 200
     assert response.json() == {
         "id": "ingestion",
-        "schema_version": "graphscribe-staged-evaluation-context-v1",
+        "schema_version": "graphscribe-staged-evaluation-context-v2",
     }
-
-
-def test_answer_endpoint_accepts_global_mode() -> None:
-    client = TestClient(create_app(Service(), "x" * 32))
-    headers = {"Authorization": f"Bearer {'x' * 32}"}
-
-    response = client.post(
-        "/v1/corpora/demo/answer",
-        headers=headers,
-        json={"question": "themes", "mode": "global"},
-    )
-
-    assert response.status_code == 200
-    assert response.json()["answer"] == "themes"
 
 
 def test_answer_stream_endpoint_emits_sse_events() -> None:

@@ -18,17 +18,15 @@ class CorpusServiceApi(Protocol):
 
 class SearchBody(BaseModel):
     query: str
-    mode: str = "graph_hybrid"
+    mode: str = "hybrid"
     top_k: int = Field(12, ge=1, le=50)
-    graph_hops: int = Field(1, ge=1, le=2)
     filters: dict[str, Any] = Field(default_factory=dict)
     include_diagnostics: bool = False
 
 
 class AnswerBody(BaseModel):
     question: str
-    mode: str = "graph_hybrid"
-    graph_hops: int = Field(1, ge=1, le=2)
+    mode: str = "hybrid"
     conversation_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 

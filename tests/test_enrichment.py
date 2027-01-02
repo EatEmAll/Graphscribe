@@ -6,7 +6,6 @@ import pytest
 
 from notebooklm_graph_pipe.enrichment.claims import ClaimExtractor, claim_rows
 from notebooklm_graph_pipe.enrichment.prompt_tuning import PromptTuner, activate_proposal, save_proposal
-from notebooklm_graph_pipe.enrichment.provisional import ProvisionalConfig, ProvisionalGraphExtractor
 from notebooklm_graph_pipe.ingestion.manifest import CorpusManifest, load_manifest, save_manifest
 from notebooklm_graph_pipe.runtime.llm_routing import CLAIM_EXTRACTION_ROLE, PROMPT_TUNING_ROLE
 from notebooklm_graph_pipe.runtime.model_executor import ModelExecutor, ModelUsage
@@ -72,20 +71,6 @@ def test_prompt_proposal_requires_exact_reviewed_id_before_activation(tmp_path: 
     assert active.status == "ACTIVE"
     assert load_manifest(manifest_path).graph["active_prompt_hash"] == proposal.id
     assert '"status": "ACTIVE"' in proposal_path.read_text(encoding="utf-8")
-
-
-def test_provisional_extraction_prunes_cross_document_hubs() -> None:
-    extractor = ProvisionalGraphExtractor(ProvisionalConfig(max_document_frequency_ratio=0.5))
-    result = extractor.extract_batch(
-        [
-            {"parent_id": "p1", "text": "GraphScribe connects Neo4j. GraphScribe architecture architecture."},
-            {"parent_id": "p2", "text": "GraphScribe exports Parquet. GraphScribe analytics analytics."},
-        ]
-    )
-
-    assert all(node.id != "graphscribe" for graph in result.values() for node in graph.nodes)
-    assert any(node.id == "architecture" for node in result["p1"].nodes)
-    assert all(relationship.type == "CO_OCCURS" for graph in result.values() for relationship in graph.relationships)
 
 
 def test_claim_extraction_is_temporal_and_parent_grounded() -> None:

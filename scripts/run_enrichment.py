@@ -14,7 +14,6 @@ if str(REPO_ROOT) not in sys.path:
 from notebooklm_graph_pipe.community.store import Neo4jCommunityStore
 from notebooklm_graph_pipe.enrichment.claims import ClaimExtractor, claim_rows
 from notebooklm_graph_pipe.enrichment.prompt_tuning import PromptTuner, activate_proposal, save_proposal
-from notebooklm_graph_pipe.enrichment.provisional import ProvisionalExtractionWorker, ProvisionalGraphExtractor
 from notebooklm_graph_pipe.ingestion.manifest import load_manifest
 from notebooklm_graph_pipe.ingestion.neo4j_store import Neo4jCorpusStore
 from notebooklm_graph_pipe.runtime.llm_json_utils import build_single_prompt_clients
@@ -39,8 +38,6 @@ def parser() -> argparse.ArgumentParser:
     activation = subparsers.add_parser("prompt-activate")
     activation.add_argument("--proposal", type=Path, required=True)
     activation.add_argument("--confirm-proposal-id", required=True)
-    provisional = subparsers.add_parser("provisional-build")
-    provisional.add_argument("--limit", type=int, default=100)
     claims = subparsers.add_parser("claims-build")
     claims.add_argument("--limit", type=int, default=100)
     return result
@@ -103,14 +100,6 @@ def main(argv: list[str] | None = None) -> int:
 
     connection = resolve_connection_mapping(manifest.neo4j)
     with GraphDatabase.driver(connection.uri, auth=(connection.username, connection.password)) as driver:
-        if args.command == "provisional-build":
-            worker = ProvisionalExtractionWorker(
-                Neo4jCorpusStore(driver, connection.database, corpus_id=manifest.corpus_id),
-                ProvisionalGraphExtractor(),
-            )
-            print(json.dumps(worker.run_batch(args.limit), indent=2, sort_keys=True))
-            return 0
-
         if args.command == "claims-build":
             extractor = ClaimExtractor(
                 model_executor(manifest_path, manifest, args.llm_routing_config, CLAIM_EXTRACTION_ROLE)

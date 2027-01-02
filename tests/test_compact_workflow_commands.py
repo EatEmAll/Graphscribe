@@ -95,7 +95,6 @@ def test_finalize_revision_lookup_is_scoped_to_manifest_corpus() -> None:
                 "revision_id": "revision-1",
                 "status": "ACTIVE",
                 "vector_ready": True,
-                "graph_ready": True,
                 "checksum": "sum",
                 "extractor": "text",
                 "extractor_version": "1",

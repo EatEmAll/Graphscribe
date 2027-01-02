@@ -66,12 +66,9 @@ class GroundedAnswerer:
         self,
         question: str,
         *,
-        mode: str = "graph_hybrid",
-        graph_hops: int = 1,
+        mode: str = "hybrid",
     ) -> dict[str, Any]:
-        result = self.retriever.search(
-            SearchRequest(question, mode=mode, graph_hops=graph_hops, include_diagnostics=True)
-        )
+        result = self.retriever.search(SearchRequest(question, mode=mode, include_diagnostics=True))
         if not result.contexts:
             return {
                 "answer": "Insufficient evidence was found in the active corpus.",

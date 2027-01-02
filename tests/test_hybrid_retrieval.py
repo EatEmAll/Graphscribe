@@ -35,9 +35,6 @@ class Backend:
     def lexical_search(self, query, limit, filters=None):
         return [candidate("shared", "d1", "p1"), candidate("lexical", "d2", "p2")]
 
-    def graph_expand(self, seed_ids, hops, limit, filters=None):
-        return [candidate("graph", "d3", "p3")]
-
     def parent_contexts(self, parent_ids):
         return {
             parent_id: {
@@ -67,13 +64,18 @@ def retriever():
     return HybridRetriever(Backend(), Embedder(), Reranker(), context_tokenizer=Tokenizer())
 
 
-def test_graph_hybrid_fuses_channels_and_builds_citations() -> None:
+def test_hybrid_is_the_default_and_fuses_vector_and_keyword_hits() -> None:
     result = retriever().search(SearchRequest("question", include_diagnostics=True))
     shared = next(item for item in result.candidates if item.chunk_id == "shared")
     assert shared.channels == {"vector", "lexical"}
-    assert any(item.chunk_id == "graph" for item in result.candidates)
-    assert [item.citation_id for item in result.contexts] == ["S1", "S2", "S3"]
-    assert result.diagnostics["graph_candidates"] == 1
+    assert [item.citation_id for item in result.contexts] == ["S1", "S2"]
+    assert result.diagnostics["mode"] == "hybrid"
+
+
+@pytest.mark.parametrize("mode", ["graph_hybrid", "global", "drift"])
+def test_graph_modes_are_refused(mode: str) -> None:
+    with pytest.raises(ValueError, match="Unsupported retrieval mode"):
+        SearchRequest("question", mode=mode)
 
 
 def test_grounded_answerer_removes_invalid_citations() -> None:
@@ -109,7 +111,6 @@ def test_no_context_returns_insufficient_evidence() -> None:
     backend = Backend()
     backend.vector_search = lambda embedding, limit, filters=None: []
     backend.lexical_search = lambda query, limit, filters=None: []
-    backend.graph_expand = lambda seed_ids, hops, limit, filters=None: []
     empty = HybridRetriever(backend, Embedder(), Reranker(), context_tokenizer=Tokenizer())
     answerer = GroundedAnswerer(empty, PromptRoleConfig("genai", "test"), object())
     answer = answerer.answer("question")
@@ -212,15 +213,10 @@ def test_lexical_backend_neutralizes_lucene_query_syntax(question: str) -> None:
     backend = Neo4jRetrievalBackend(_recording_driver(calls), "neo4j", "corpus-id")
 
     backend.lexical_search(question, 5)
-    backend.search_community_reports(question, [1.0, 0.0], limit=1)
 
-    lexical_text = calls[0][1]["search_text"]
-    community_text = next(
-        parameters["search_text"] for query, parameters in calls if "community_report_keyword_v1" in query
-    )
-    for text in (lexical_text, community_text):
-        assert _unescaped_lucene_syntax(text) == []
-        assert {"momentum", "horizon", "factors", "strategy"} & set(text.lower().replace("\\", " ").split())
+    text = calls[0][1]["search_text"]
+    assert _unescaped_lucene_syntax(text) == []
+    assert {"momentum", "horizon", "factors", "strategy"} & set(text.lower().replace("\\", " ").split())
 
 
 def test_lexical_backend_skips_queries_without_searchable_terms() -> None:
@@ -278,70 +274,6 @@ def test_vector_backend_widens_global_query_until_corpus_results_are_found() -> 
     assert query_limits == [3, 12, 48, 192, 768, 1000]
 
 
-def test_community_backend_widens_global_indexes_until_active_corpus_results_are_found() -> None:
-    overfetch_values = []
-
-    class Result(list):
-        def __init__(self, values=(), single_value=None):
-            super().__init__(values)
-            self.single_value = single_value
-
-        def single(self):
-            return self.single_value
-
-    class Session:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def run(self, query_text, **parameters):
-            if "RETURN count(report) AS count" in query_text:
-                return Result(single_value={"count": 500})
-            overfetch_values.append(parameters["overfetch"])
-            if parameters["overfetch"] < 500:
-                return Result()
-            return Result([{"report_id": "target", "findings": []}])
-
-    class Driver:
-        def session(self, **kwargs):
-            return Session()
-
-    reports = Neo4jRetrievalBackend(Driver(), "neo4j", "corpus-id").search_community_reports(
-        "question", [1.0, 0.0], limit=1
-    )
-
-    assert reports[0]["report_id"] == "target"
-    assert overfetch_values == [4, 16, 64, 256, 500]
-
-
-def test_graph_backend_uses_neo4j_5_compatible_variable_paths() -> None:
-    calls = []
-
-    class Session:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args):
-            return False
-
-        def run(self, query, **parameters):
-            calls.append((query, parameters))
-            return []
-
-    class Driver:
-        def session(self, **kwargs):
-            return Session()
-
-    backend = Neo4jRetrievalBackend(Driver(), "neo4j", "corpus-id")
-    assert backend.graph_expand(["seed"], 2, 5) == []
-    assert backend.graph_neighbors("entity", 2) == []
-    assert all(":!HAS_ENTITY" not in query for query, _ in calls)
-    assert all("all(rel IN relationships(path)" in query for query, _ in calls)
-    assert all(parameters["corpus_id"] == "corpus-id" for _, parameters in calls)
-
-
 def test_parent_backend_uses_declared_indexes_and_parent_paths() -> None:
     calls = []
 
@@ -386,15 +318,10 @@ def test_parent_backend_uses_declared_indexes_and_parent_paths() -> None:
         keyword_index="parent_keyword_v1",
     )
     result = backend.vector_search([1.0, 0.0], 1)
-    backend.graph_expand(["parent-1"], 1, 5)
 
     assert result[0].chunk_id == result[0].parent_id == "parent-1"
     assert "queryNodes('parent_embedding_v1'" in calls[0][0]
     assert "-[:HAS_PARENT]->(unit:ParentChunk)" in calls[0][0]
-    graph_query = calls[1][0]
-    assert "(seed_parent:ParentChunk {id: seed_id})" in graph_query
-    assert "coalesce(rel.source_parent_ids, [])" in graph_query
-    assert graph_query.count("<-[:ACTIVE_REVISION]-(:Document)") >= 3
 
 
 def test_backend_rejects_unsafe_index_names() -> None:
@@ -430,15 +357,12 @@ def test_every_search_reads_only_active_revisions_of_ready_documents() -> None:
     )
     backend.vector_search([0.0], 5)
     backend.lexical_search("question", 5)
-    backend.graph_expand(["p"], 1, 5)
     backend.parent_contexts(["p"])
 
     searches = [query for query in queries if "$corpus_id" in query]
-    assert len(searches) == 4
+    assert len(searches) == 3
     for query in searches:
-        assert "-[:ACTIVE_REVISION]->(revision:DocumentRevision)" in query or (
-            "(revision:DocumentRevision)<-[:ACTIVE_REVISION]-(document:Document)" in query
-        )
+        assert "-[:ACTIVE_REVISION]->(revision:DocumentRevision)" in query
         assert "document.status = 'READY'" in query
         assert "HAS_REVISION" not in query
 
