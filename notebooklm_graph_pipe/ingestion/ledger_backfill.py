@@ -52,7 +52,7 @@ def reconcile_inventory(
                 raise ValueError(f"No canonical Aura document for content source {source_id}.")
             if materialized.get("title") != old.get("title") or materialized.get("checksum") != old.get("sha256"):
                 raise ValueError(f"Canonical title/checksum mismatch for source {source_id}.")
-            if not all(materialized.get(name) is True for name in ("vector_ready", "graph_ready")):
+            if materialized.get("vector_ready") is not True:
                 raise ValueError(f"Canonical document is not retrieval-ready for source {source_id}.")
         elif materialized:
             raise ValueError(f"Empty historical source unexpectedly has canonical content: {source_id}.")

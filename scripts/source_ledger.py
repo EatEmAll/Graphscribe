@@ -29,7 +29,7 @@ def _documents(session, corpus_id: str):
         WHERE d.source_uri STARTS WITH 'documents/'
         RETURN replace(replace(d.source_uri, 'documents/', ''), '.md', '') AS source_id,
                d.id AS document_id, d.title AS title, r.checksum AS checksum,
-               r.vector_ready AS vector_ready, r.graph_ready AS graph_ready
+               r.vector_ready AS vector_ready
         """, corpus_id=corpus_id
     )]
     legacy_raw = [dict(row) for row in session.run(
@@ -58,7 +58,7 @@ def _audit(session, corpus_id: str) -> dict[str, int]:
         RETURN count(DISTINCT s) AS total,
                count(DISTINCT CASE WHEN s.retrieval_status='ACTIVE' THEN s END) AS active,
                count(DISTINCT CASE WHEN s.retrieval_status='LEGACY_ONLY' THEN s END) AS legacy_only,
-               count(DISTINCT CASE WHEN d IS NOT NULL AND r.vector_ready AND r.graph_ready THEN s END) AS ready,
+               count(DISTINCT CASE WHEN d IS NOT NULL AND r.vector_ready THEN s END) AS ready,
                count(DISTINCT CASE WHEN legacy IS NOT NULL THEN s END) AS with_legacy,
                count(DISTINCT CASE WHEN s.provider='youtube' THEN s END) AS youtube,
                count(DISTINCT CASE WHEN s.provider='document' THEN s END) AS documents,

@@ -25,7 +25,7 @@ def test_service_uses_history_only_as_conversation_context(tmp_path) -> None:
     questions = []
 
     class Answerer:
-        def answer(self, question, mode, graph_hops):
+        def answer(self, question, mode):
             questions.append(question)
             return {"answer": "grounded", "citations": [{"parent_id": "p"}], "warnings": []}
 

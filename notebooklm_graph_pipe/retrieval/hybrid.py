@@ -6,21 +6,13 @@ from typing import Any, Protocol, Sequence
 from .models import Candidate, ContextItem
 
 
-MODES = {"vector", "lexical", "hybrid", "graph_hybrid"}
+MODES = {"vector", "lexical", "hybrid"}
 
 
 class RetrievalBackend(Protocol):
     def vector_search(self, embedding: Sequence[float], limit: int, filters: dict[str, Any] | None = None) -> list[Candidate]: ...
 
     def lexical_search(self, query: str, limit: int, filters: dict[str, Any] | None = None) -> list[Candidate]: ...
-
-    def graph_expand(
-        self,
-        seed_ids: Sequence[str],
-        hops: int,
-        limit: int,
-        filters: dict[str, Any] | None = None,
-    ) -> list[Candidate]: ...
 
     def parent_contexts(self, parent_ids: Sequence[str]) -> dict[str, dict[str, Any]]: ...
 
@@ -36,9 +28,8 @@ class Reranker(Protocol):
 @dataclass(frozen=True)
 class SearchRequest:
     query: str
-    mode: str = "graph_hybrid"
+    mode: str = "hybrid"
     top_k: int = 12
-    graph_hops: int = 1
     include_diagnostics: bool = False
     filters: dict[str, Any] = field(default_factory=dict)
 
@@ -49,8 +40,6 @@ class SearchRequest:
             raise ValueError("Search query cannot be empty.")
         if not 1 <= self.top_k <= 50:
             raise ValueError("top_k must be between 1 and 50.")
-        if self.graph_hops not in {1, 2}:
-            raise ValueError("graph_hops must be one or two.")
 
 
 @dataclass
@@ -129,44 +118,21 @@ class HybridRetriever:
 
     def search(self, request: SearchRequest) -> SearchResult:
         channels: dict[str, Sequence[Candidate]] = {}
-        if request.mode in {"vector", "hybrid", "graph_hybrid"}:
+        if request.mode in {"vector", "hybrid"}:
             channels["vector"] = self.vector_retriever.vector_search(
                 self.embedder.embed_query(request.query), 50, request.filters
             )
-        if request.mode in {"lexical", "hybrid", "graph_hybrid"}:
+        if request.mode in {"lexical", "hybrid"}:
             channels["lexical"] = self.backend.lexical_search(request.query, 50, request.filters)
         fused = reciprocal_rank_fusion(channels)[:50]
-        graph_candidates: list[Candidate] = []
-        if request.mode == "graph_hybrid":
-            graph_candidates = self.backend.graph_expand(
-                [candidate.chunk_id for candidate in fused[:15]],
-                request.graph_hops,
-                25,
-                request.filters,
-            )
-            for rank, candidate in enumerate(graph_candidates, 1):
-                candidate.channels.add("graph")
-                candidate.channel_ranks["graph"] = rank
-                candidate.rrf_score += 1.0 / (60 + rank)
-        union = {candidate.chunk_id: candidate for candidate in fused}
-        for candidate in graph_candidates:
-            existing = union.get(candidate.chunk_id)
-            if existing is None:
-                union[candidate.chunk_id] = candidate
-            else:
-                existing.channels.update(candidate.channels)
-                existing.channel_ranks.update(candidate.channel_ranks)
-                existing.graph_paths.extend(candidate.graph_paths)
-                existing.rrf_score += candidate.rrf_score
-        reranked = self.reranker.rerank(request.query, list(union.values())[:75])
+        reranked = self.reranker.rerank(request.query, fused)
         selected = self._select_candidates(reranked, request.top_k)
         contexts = self._build_contexts(selected)
         diagnostics = {
             "mode": request.mode,
             "vector_candidates": len(channels.get("vector", ())),
             "lexical_candidates": len(channels.get("lexical", ())),
-            "graph_candidates": len(graph_candidates),
-            "candidate_count": len(union),
+            "candidate_count": len(fused),
             "reranked_count": len(reranked),
             "parents_used": len(contexts),
         }

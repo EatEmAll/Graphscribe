@@ -25,7 +25,7 @@ def _revision(driver, database: str, corpus_id: str, revision_id: str) -> dict |
                   (document:Document)-[:HAS_REVISION]->(revision:DocumentRevision {id: $revision_id})
             RETURN document.id AS document_id, revision.id AS revision_id,
                    revision.status AS status, revision.vector_ready AS vector_ready,
-                   revision.graph_ready AS graph_ready, revision.checksum AS checksum,
+                   revision.checksum AS checksum,
                    revision.extractor AS extractor, revision.extractor_version AS extractor_version,
                    EXISTS { MATCH (document)-[:ACTIVE_REVISION]->(revision) } AS is_active
             """,
@@ -130,10 +130,9 @@ def main(argv: list[str] | None = None) -> int:
                 if row["status"] != "ACTIVE"
                 or not row["is_active"]
                 or not row["vector_ready"]
-                or not row["graph_ready"]
             ]
             if invalid:
-                raise RuntimeError(f"Only ACTIVE, vector-ready, graph-ready revisions can be accepted: {invalid}")
+                raise RuntimeError(f"Only ACTIVE, vector-ready revisions can be accepted: {invalid}")
             garbage_collected = store.garbage_collect(document_ids)
             result = {"accepted": [args.revision_id], "garbage_collected": garbage_collected}
         else:

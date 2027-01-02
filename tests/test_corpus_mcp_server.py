@@ -33,7 +33,6 @@ class SearchService:
                 "page_start": None, "page_end": None, "timestamp_start_ms": None,
                 "timestamp_end_ms": None, "section_path": ["Intro"], "channels": ["lexical", "vector"],
                 "channel_ranks": {"vector": index + 1}, "rrf_score": 0.03, "reranker_score": 1.5,
-                "graph_paths": [],
             })
             contexts.append({
                 "citation_id": f"S{index + 1}", "parent_id": f"p{index}", "document_id": f"d{index}",
@@ -41,7 +40,7 @@ class SearchService:
                 "page_start": None, "page_end": None, "timestamp_start_ms": None,
                 "timestamp_end_ms": None, "section_path": ["Intro"], "matched_chunk_ids": [f"p{index}"],
             })
-        return {"results": results, "contexts": contexts, "diagnostics": {}}
+        return {"results": results, "contexts": contexts, "diagnostics": {}, "notice": "kept"}
 
     def list_sources(self, key, *, query=None, offset=0, limit=50):
         self.payloads.append((key, {"query": query, "offset": offset, "limit": limit}))
@@ -61,6 +60,7 @@ def test_corpus_search_returns_each_passage_once_within_the_default_size_bound()
 
     assert service.payloads[0][1]["top_k"] == 12
     assert len(payload["results"]) == 12
+    assert payload["notice"] == "kept"  # a field the service adds passes through
     assert all("text" not in context for context in payload["contexts"])
     assert [context["citation_id"] for context in payload["contexts"]][:2] == ["S1", "S2"]
     first = payload["results"][0]
@@ -118,5 +118,5 @@ def test_tool_descriptions_state_payload_size_and_call_pattern() -> None:
 
     assert "characters" in tools["corpus_search"] and "corpus_answer" in tools["corpus_search"]
     assert "source_list" in tools["source_get"] and "query" in tools["source_list"]
-    for name in ("corpus_search", "corpus_answer", "source_list", "graph_neighbors"):
+    for name in ("corpus_search", "corpus_answer", "source_list"):
         assert "Payload" in tools[name], name

@@ -10,12 +10,8 @@ from typing import Any
 SINGLE_PROMPT_CLIENTS = {"genai", "openai", "codex", "claude"}
 ANSWER_ROLE = "single_prompt.answer"
 COMMUNITY_REPORT_ROLE = "single_prompt.community_report"
-GLOBAL_MAP_ROLE = "single_prompt.global_map"
-GLOBAL_REDUCE_ROLE = "single_prompt.global_reduce"
-DRIFT_PLANNER_ROLE = "single_prompt.drift_planner"
 PROMPT_TUNING_ROLE = "single_prompt.prompt_tuning"
 CLAIM_EXTRACTION_ROLE = "single_prompt.claim_extraction"
-GRAPH_EXTRACTION_ROLE = "single_prompt.graph_extraction"
 EVALUATION_JUDGE_ROLE = "single_prompt.evaluation_judge"
 EVALUATION_QUESTION_ROLE = "single_prompt.evaluation_question_generation"
 
@@ -90,11 +86,7 @@ def resolve_prompt_role(
 ) -> PromptRoleConfig:
     config = load_routing_config(config_path)
     raw = _lookup_role(config, role) or {}
-    # "none" leaves a step without a model call, which only graph extraction supports.
-    allowed = SINGLE_PROMPT_CLIENTS | ({"none"} if role == GRAPH_EXTRACTION_ROLE else set())
-    client = _normalize_client(raw.get("client", default_client), allowed=allowed, role=role)
-    if client == "none":
-        default_model = client
+    client = _normalize_client(raw.get("client", default_client), allowed=SINGLE_PROMPT_CLIENTS, role=role)
     model = str(raw.get("model", default_model) or "").strip()
     if not model:
         raise ValueError(f"Role '{role}' must define a non-empty model.")

@@ -100,7 +100,7 @@ def main() -> None:
     parser.add_argument("--queries-file", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--stage", choices=("100k", "1m", "5m", "custom"), default="custom")
-    parser.add_argument("--modes", nargs="+", choices=("vector", "lexical", "hybrid", "graph_hybrid"), default=("hybrid", "graph_hybrid"))
+    parser.add_argument("--modes", nargs="+", choices=("vector", "lexical", "hybrid"), default=("hybrid",))
     parser.add_argument("--warmups", type=int, default=5)
     parser.add_argument("--iterations", type=int, default=100)
     parser.add_argument("--top-k", type=int, default=12)

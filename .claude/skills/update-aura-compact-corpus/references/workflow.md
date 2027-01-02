@@ -9,17 +9,10 @@ Use the operator's local Aura compact workflow notes as the canonical command re
 | Manifest is not parent retrieval | Stop; this workflow targets the Aura compact projection only. |
 | Target confirmation differs | Stop and resolve the correct manifest. |
 | Capacity headroom fails | Stop; resize or build another projection. |
-| Ledger identity conflicts or has multiple matches | Stop without embedding or graph writes; resolve exact evidence. |
+| Ledger identity conflicts or has multiple matches | Stop without embedding or database writes; resolve exact evidence. |
 | NotebookLM source has no original URL | Infer its source type and use exact normalized content as the temporary canonical identity; retain the NotebookLM ID as an alias. |
 | Ledger source is `LEGACY_ONLY` | Report it as already ingested; require explicit `--force-refresh` to materialize it. |
 | Source checksum is unchanged in Aura | Record it as unchanged; do not re-embed. |
 | Parent persistence fails | Keep or restore the prior active revision. |
-| Graph parents remain failed | Retry extraction; do not consolidate. |
-| Pre-consolidation quality fails | Roll back the corpus revision. |
-| Delta dry-run is unsafe | Keep the graph unconsolidated and investigate. |
-| Post-consolidation quality fails | Restore the exported on-demand Aura snapshot; revision rollback is insufficient. |
+| Quality fails | Roll back the corpus revision. |
 | All gates pass | Accept the active revision, then garbage-collect inactive revisions. |
-
-## Consolidation scope
-
-Consolidation merges lemmatized duplicate names among the entities grounded in the selected revision IDs, and calls no model.

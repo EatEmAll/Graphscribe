@@ -21,6 +21,7 @@ def compact_search_response(
 
     ``results[].text`` is the only passage text; ``contexts`` keep citation metadata without
     repeating it. Results past the total budget are dropped and counted in ``omitted_results``.
+    Any other field a service adds to its response is passed through unchanged.
     """
     results: list[dict[str, Any]] = []
     remaining = max_total_chars
@@ -33,6 +34,7 @@ def compact_search_response(
         remaining -= len(kept)
         results.append({**result, "text": kept, "text_chars": len(text), "text_truncated": len(kept) < len(text)})
     return {
+        **response,
         "results": results,
         "omitted_results": len(source_results) - len(results),
         "contexts": [
@@ -69,13 +71,12 @@ def create_mcp_server(service: CorpusService):
     def corpus_search(
         corpus_key: str,
         query: str,
-        mode: str = "graph_hybrid",
+        mode: str = "hybrid",
         top_k: int = 12,
-        graph_hops: int = 1,
         max_passage_chars: int = DEFAULT_MAX_PASSAGE_CHARS,
         max_total_chars: int = DEFAULT_MAX_TOTAL_CHARS,
     ) -> dict[str, Any]:
-        """Search a corpus with vector, lexical, or graph-hybrid retrieval and return ranked passages.
+        """Search a corpus with vector, lexical, or hybrid retrieval and return ranked passages.
 
         Any natural-language query is accepted; query syntax characters are matched literally.
         Payload: each passage's text appears once, in results[].text, cut to max_passage_chars
@@ -91,7 +92,7 @@ def create_mcp_server(service: CorpusService):
                 raise ValueError(f"{name} must be between 1 and {MAX_TEXT_BOUND}.")
         response = service.search(
             corpus_key,
-            {"query": query, "mode": mode, "top_k": top_k, "graph_hops": graph_hops},
+            {"query": query, "mode": mode, "top_k": top_k},
         )
         return compact_search_response(
             response, max_passage_chars=max_passage_chars, max_total_chars=max_total_chars
@@ -101,23 +102,20 @@ def create_mcp_server(service: CorpusService):
     def corpus_answer(
         corpus_key: str,
         question: str,
-        mode: str = "graph_hybrid",
-        graph_hops: int = 1,
+        mode: str = "hybrid",
         conversation_id: str | None = None,
     ) -> dict[str, Any]:
         """Answer a corpus-grounded question with validated source citations.
 
         Any natural-language question is accepted. Payload: the answer plus citations with
         280-character quote previews, typically a few thousand tokens. Recommended pattern: the
-        first call for a research question; follow up with corpus_search for full passages and
-        graph_neighbors for related entities.
+        first call for a research question; follow up with corpus_search for full passages.
         """
         return service.answer(
             corpus_key,
             {
                 "question": question,
                 "mode": mode,
-                "graph_hops": graph_hops,
                 "conversation_id": conversation_id,
             },
         )
@@ -152,20 +150,5 @@ def create_mcp_server(service: CorpusService):
     def sync_status(job_id: str) -> dict[str, Any]:
         """Read the status of a corpus synchronization job. Payload: one small record."""
         return service.get_job(job_id)
-
-    @server.tool()
-    def graph_neighbors(
-        corpus_key: str,
-        entity_id: str,
-        hops: int = 1,
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
-        """Explore one or two graph hops around an entity in a corpus.
-
-        Payload: up to limit (default 50, at most 200) neighbor rows with entity descriptions.
-        Recommended pattern: start with one hop and a small limit; a relationship is a lead to
-        revalidate with corpus_answer, not evidence by itself.
-        """
-        return service.graph_neighbors(corpus_key, entity_id, hops, limit)
 
     return server

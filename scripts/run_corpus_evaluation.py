@@ -26,8 +26,7 @@ from notebooklm_graph_pipe.service.registry import CorpusRegistry
 from notebooklm_graph_pipe.service.runtime import RuntimeFactory
 
 
-TEXT_HYBRID = "hybrid"
-GRAPH_HYBRID = "graph_hybrid"
+MODE = "hybrid"
 
 
 @dataclass(frozen=True)
@@ -124,12 +123,7 @@ class EvaluationModel:
         for query in discovery_queries:
             result = service.search(
                 corpus_key,
-                {
-                    "query": query,
-                    "mode": GRAPH_HYBRID,
-                    "top_k": 12,
-                    "graph_hops": 1,
-                },
+                {"query": query, "mode": MODE, "top_k": 12},
             )
             for context in result.get("contexts") or []:
                 context_parts.append(f"SOURCE: {context.get('title')}\n{context.get('text')}")
@@ -224,50 +218,33 @@ def evaluate(
     for question in questions:
         if question.id in completed_ids:
             continue
-        answers: dict[str, dict[str, Any]] = {}
-        for mode in (TEXT_HYBRID, GRAPH_HYBRID):
-            answer = service.answer(corpus_key, {"question": question.text, "mode": mode, "graph_hops": 1})
-            answers[mode] = answer
+        answer = service.answer(corpus_key, {"question": question.text, "mode": MODE})
         row: dict[str, Any] = {
             "question_id": question.id,
             "question": question.text,
             "reserve": question.reserve,
             "category": question.category,
-            "answers": answers,
-            "citation_validity": {
-                mode: citation_validity(answer) for mode, answer in answers.items()
-            },
+            "answers": {MODE: answer},
+            "citation_validity": {MODE: citation_validity(answer)},
         }
         if judge:
-            row["judgments"] = {
-                mode: judge(question.text, mode, answer) for mode, answer in answers.items()
-            }
+            row["judgments"] = {MODE: judge(question.text, MODE, answer)}
         rows.append(row)
         if checkpoint:
-            checkpoint(build_report(corpus_key, rows, judge is not None))
-    return build_report(corpus_key, rows, judge is not None)
+            checkpoint(build_report(corpus_key, rows))
+    return build_report(corpus_key, rows)
 
 
-def build_report(corpus_key: str, rows: list[dict[str, Any]], judged: bool) -> dict[str, Any]:
-    wins = {TEXT_HYBRID: 0, GRAPH_HYBRID: 0, "tie": 0}
-    if judged:
-        for row in rows:
-            left = row["judgments"][TEXT_HYBRID]["total_score"]
-            right = row["judgments"][GRAPH_HYBRID]["total_score"]
-            winner = "tie" if abs(left - right) <= 1 else GRAPH_HYBRID if right > left else TEXT_HYBRID
-            row["winner"] = winner
-            wins[winner] += 1
+def build_report(corpus_key: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "corpus_key": corpus_key,
-        "conditions": [TEXT_HYBRID, GRAPH_HYBRID],
+        "conditions": [MODE],
         "questions": rows,
         "summary": {
             "question_count": len(rows),
             "mean_citation_validity": {
-                mode: sum(row["citation_validity"][mode] for row in rows) / len(rows)
-                for mode in (TEXT_HYBRID, GRAPH_HYBRID)
+                MODE: sum(row["citation_validity"][MODE] for row in rows) / len(rows)
             },
-            "wins": wins,
         },
     }
 
@@ -295,13 +272,13 @@ def load_completed_rows(
         question = expected.get(str(row.get("question_id")))
         if question is None or row.get("question") != question.text or row.get("category") != question.category:
             raise ValueError(f"Checkpoint question mismatch in {path}")
-        if set((row.get("judgments") or {}).keys()) != {TEXT_HYBRID, GRAPH_HYBRID}:
+        if set((row.get("judgments") or {}).keys()) != {MODE}:
             raise ValueError(f"Checkpoint contains an incomplete question in {path}")
     return rows
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compare text-hybrid and graph-hybrid retrieval on a v3 corpus.")
+    parser = argparse.ArgumentParser(description="Evaluate hybrid retrieval on a v3 corpus.")
     parser.add_argument("--manifest-path", required=True)
     parser.add_argument("--questions-file")
     parser.add_argument("--output")

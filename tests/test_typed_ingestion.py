@@ -113,32 +113,20 @@ def test_staging_marks_vector_ready_without_creating_active_revision() -> None:
     assert "MERGE (document)-[:ACTIVE_REVISION]" not in query
 
 
-def test_staged_evaluation_context_is_measured_from_graph_state() -> None:
+def test_staged_evaluation_context_is_measured_from_what_is_stored() -> None:
     class Store:
         def staged_revision_state(self, document_id, revision_id):
             assert (document_id, revision_id) == ("document", "revision")
             return {
                 "status": "STAGED",
                 "vector_ready": True,
-                "graph_ready": True,
                 "parent_count": 2,
-                "completed_parents": 2,
                 "retrievable_parents": 2,
                 "is_active": False,
             }
 
         def capacity_counts(self):
             return {"nodes": 50_000, "relationships": 100_000}
-
-        def staged_revision_failures(self, document_id, revision_id):
-            assert (document_id, revision_id) == ("document", "revision")
-            return [
-                {
-                    "parent_id": "parent-2",
-                    "attempts": 2,
-                    "graph_error": "RuntimeError: upstream rejected request",
-                }
-            ]
 
         def close(self):
             pass
@@ -168,7 +156,6 @@ def test_staged_evaluation_context_is_measured_from_graph_state() -> None:
     context = manager.evaluation_context(record.id)
 
     assert context["metrics"] == {
-        "graph_expansion_ratio": 1.0,
         "capacity_headroom_ratio": 0.75,
         "source_canary_retrieved": True,
     }
@@ -178,23 +165,11 @@ def test_staged_evaluation_context_is_measured_from_graph_state() -> None:
         "maximum_nodes": 200_000,
         "maximum_relationships": 400_000,
     }
-    assert context["failures"] == [
-        {
-            "parent_id": "parent-2",
-            "attempts": 2,
-            "error_type": "RuntimeError",
-            "error_sha256": hashlib.sha256(
-                b"RuntimeError: upstream rejected request"
-            ).hexdigest(),
-            "message": "RuntimeError: upstream rejected request",
-        }
-    ]
 
 
 _STORED = {
-    "state": {"graph_ready": True, "completed_parents": 2},
+    "state": {"parent_count": 2, "retrievable_parents": 2},
     "metrics": {
-        "graph_expansion_ratio": 1.0,
         "capacity_headroom_ratio": 0.25,
         "source_canary_retrieved": True,
     },
@@ -231,24 +206,21 @@ def test_evaluate_passes_a_stored_revision_and_persists_it() -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "metrics", "failure"),
+    ("metrics", "failure"),
     [
-        ({}, {"source_canary_retrieved": False}, "source_canary_retrieved"),
-        ({}, {"capacity_headroom_ratio": 0.249}, "capacity_headroom_ratio"),
-        ({"graph_ready": False}, {}, "graph_ready"),
-        ({"completed_parents": 1}, {}, "graph_ready"),
-        ({}, {"graph_expansion_ratio": 0.89}, "graph_expansion_ratio"),
+        ({"source_canary_retrieved": False}, "source_canary_retrieved"),
+        ({"capacity_headroom_ratio": 0.249}, "capacity_headroom_ratio"),
     ],
 )
-def test_evaluate_refuses_a_revision_that_is_not_wholly_stored(state, metrics, failure) -> None:
-    record = _evaluate({"state": _STORED["state"] | state, "metrics": _STORED["metrics"] | metrics})
+def test_evaluate_refuses_a_revision_that_is_not_wholly_stored(metrics, failure) -> None:
+    record = _evaluate({"state": _STORED["state"], "metrics": _STORED["metrics"] | metrics})
 
     assert record.evaluation["passed"] is False
     assert record.evaluation["failures"] == [failure]
 
 
 def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path: Path, monkeypatch) -> None:
-    """Graph extraction is faked here; ``test_entity_vocabulary.py`` runs its real worker routed to "none"."""
+    """The fake store has no method that writes a concept, so an attempt to link one would quarantine the paper."""
     import subprocess
 
     from notebooklm_graph_pipe.retrieval.answering import GroundedAnswerer
@@ -264,6 +236,8 @@ def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path:
     monkeypatch.setattr(model_adapters.RoutedJsonAdapter, "__init__", no_model)
     monkeypatch.setattr(ModelExecutor, "execute_json", no_model)
     monkeypatch.setattr(GroundedAnswerer, "answer", no_model)
+
+    stored_parents = 0
 
     class Store:
         activated: list[str] = []
@@ -287,11 +261,7 @@ def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path:
             pass
 
         def staged_revision_state(self, document_id, revision_id):
-            return {"status": "STAGED", "graph_ready": True, "completed_parents": 1,
-                    "retrievable_parents": 1, "is_active": False}
-
-        def staged_revision_failures(self, *_args):
-            return []
+            return {"status": "STAGED", "parent_count": 1, "retrievable_parents": stored_parents, "is_active": False}
 
         def capacity_counts(self):
             return {"nodes": 1, "relationships": 1}
@@ -309,9 +279,6 @@ def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path:
     )
     save_manifest(tmp_path / "registry" / "demo" / "manifest.json", manifest)
 
-    async def run_batch(limit, *, revision_id):
-        return {"requested": limit, "failed": 0}
-
     chunks = SimpleNamespace(
         parents=[SimpleNamespace(id="parent")],
         children=[SimpleNamespace(parent_id="parent", text="Mechanism", token_count=1)],
@@ -325,7 +292,6 @@ def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path:
             fingerprint="f", embed_documents=lambda texts: [[1.0] for _ in texts]
         ),
         chunker_factory=lambda: SimpleNamespace(chunk=lambda _document: chunks),
-        graph_worker_factory=lambda *_args: SimpleNamespace(run_batch=run_batch),
     )
     record = manager.submit(
         "demo", idempotency_key="k", package_sha256=package_digest(package), package_path="package"
@@ -333,45 +299,45 @@ def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path:
     manager._executor.shutdown(wait=True)
 
     assert (record.status, record.error) == ("staged", "")
+    assert manager.evaluate(record.id).evaluation["failures"] == ["source_canary_retrieved"]
+    with pytest.raises(RuntimeError, match="must pass evaluation"):
+        manager.accept(record.id)
+    stored_parents = 1  # the section's text and embedding are now both stored
     assert manager.evaluate(record.id).evaluation["passed"] is True
     assert manager.accept(record.id).status == "accepted"
     assert Store.activated == [record.document_id]
 
 
-def test_staged_revision_failures_are_scoped_and_failed_only() -> None:
+def test_staged_state_counts_sections_stored_with_text_and_embedding() -> None:
     calls: list[tuple[str, dict]] = []
+    store = Neo4jCorpusStore(SimpleNamespace(session=lambda **kwargs: _RecordingSession(calls, {"status": "STAGED"})))
 
-    class Session:
-        def __enter__(self):
-            return self
+    assert store.staged_revision_state("document", "revision") == {"status": "STAGED"}
+    query, _ = calls[0]
+    assert "parent.embedding IS NOT NULL" in query and "trim(coalesce(parent.text, '')) <> ''" in query
+    assert "graph_" not in query
 
-        def __exit__(self, *args):
-            return False
 
-        def run(self, query, **parameters):
-            calls.append((query, parameters))
-            return [
-                {
-                    "parent_id": "parent",
-                    "attempts": 3,
-                    "graph_error": "ValueError: invalid graph",
-                }
-            ]
-
-    store = Neo4jCorpusStore(SimpleNamespace(session=lambda **kwargs: Session()))
-
-    assert store.staged_revision_failures("document", "revision") == [
-        {
-            "parent_id": "parent",
-            "attempts": 3,
-            "graph_error": "ValueError: invalid graph",
-        }
-    ]
-    query, parameters = calls[0]
-    assert "Document {id: $document_id}" in query
-    assert "DocumentRevision {id: $revision_id}" in query
-    assert "parent.graph_status = 'FAILED'" in query
-    assert parameters == {"document_id": "document", "revision_id": "revision"}
+def test_a_record_written_before_graph_extraction_left_still_loads(tmp_path: Path) -> None:
+    manifest = CorpusManifest(corpus_id("demo"), "demo", "Demo", {"database": "neo4j"})
+    save_manifest(tmp_path / "registry" / "demo" / "manifest.json", manifest)
+    stored = {
+        "id": "old", "corpus_key": "demo", "idempotency_key": "k", "package_sha256": "0" * 64,
+        "package_path": "package", "status": "accepted", "created_at": "t", "updated_at": "t",
+        "graph_extraction": {"passes": [{"requested": 2, "completed": 2, "failed": 0}]},
+        "measurement": {"status": "measured"},
+        "evaluation": {"passed": True, "failures": [], "metrics": {"graph_expansion_ratio": 1.0}},
+    }
+    path = tmp_path / "registry" / "demo" / "ingestions" / "old.json"
+    path.parent.mkdir()
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    manager = CorpusIngestionManager(
+        CorpusRegistry(tmp_path / "registry"), SimpleNamespace(), tmp_path, chunker_factory=lambda: SimpleNamespace()
+    )
+    try:
+        assert manager.get("old").graph_extraction == stored["graph_extraction"]
+    finally:
+        manager.close()
 
 
 def test_capacity_counts_preserve_empty_relationship_inventory() -> None:
@@ -398,7 +364,7 @@ def test_capacity_counts_preserve_empty_relationship_inventory() -> None:
     assert "OPTIONAL MATCH ()-[relationship]->()" in calls[0]
 
 
-def test_acceptance_can_require_graph_ready_staged_revision() -> None:
+def test_acceptance_can_require_a_staged_revision() -> None:
     calls: list[tuple[str, dict]] = []
 
     class Result:
@@ -423,7 +389,7 @@ def test_acceptance_can_require_graph_ready_staged_revision() -> None:
 
     query, parameters = calls[0]
     assert "revision.status = 'STAGED'" in query
-    assert "revision.graph_ready = true" in query
+    assert "graph_ready" not in query
     assert "WITH document, revision, actual" in query
     assert parameters["require_staged"] is True
 

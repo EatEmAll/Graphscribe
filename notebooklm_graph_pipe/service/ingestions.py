@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import threading
@@ -17,7 +16,7 @@ from notebooklm_graph_pipe.ingestion.adapters import ExtractionContext, SourcePa
 from notebooklm_graph_pipe.ingestion.chunking import HierarchicalChunker, load_minilm_tokenizer
 from notebooklm_graph_pipe.ingestion.compact_sync import _reidentify_document
 from notebooklm_graph_pipe.ingestion.embeddings import MiniLMEmbedder, weighted_parent_embedding
-from notebooklm_graph_pipe.ingestion.manifest import SourceManifestEntry, load_manifest, save_manifest
+from notebooklm_graph_pipe.ingestion.manifest import SourceManifestEntry, save_manifest
 from notebooklm_graph_pipe.ingestion.neo4j_store import Neo4jCorpusStore
 from notebooklm_graph_pipe.ingestion.source_ledger import SourceIdentity, identity_from_document
 
@@ -28,10 +27,8 @@ from .runtime import RuntimeFactory
 TERMINAL = frozenset({"duplicate", "accepted", "rolled_back", "failed", "quarantined"})
 DEFAULT_MAXIMUM_NODES = 200_000
 DEFAULT_MAXIMUM_RELATIONSHIPS = 400_000
-# The evaluation gate requires this capacity headroom, so staging never graphs past it.
+# The evaluation gate requires this capacity headroom.
 CAPACITY_HEADROOM = 0.25
-# Graph extraction passes per staged revision; each pass retries only still-pending parents.
-GRAPH_EXTRACTION_PASSES = 3
 
 
 def utc_now() -> str:
@@ -73,8 +70,8 @@ class IngestionRecord:
     ledger: dict[str, Any] | None = None
     ledger_match: dict[str, Any] | None = None
     evaluation: dict[str, Any] = field(default_factory=dict)
+    # Written by removed steps. Stored records still carry them, and loading passes every key.
     graph_extraction: dict[str, Any] = field(default_factory=dict)
-    # Written by a removed step. Stored records still carry it, and loading passes every key.
     measurement: dict[str, Any] = field(default_factory=dict)
     rollback_cleanups: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
@@ -92,7 +89,6 @@ class CorpusIngestionManager:
         chunker_factory: Callable[[], HierarchicalChunker] | None = None,
         maximum_nodes: int = DEFAULT_MAXIMUM_NODES,
         maximum_relationships: int = DEFAULT_MAXIMUM_RELATIONSHIPS,
-        graph_worker_factory: Callable[[Neo4jCorpusStore, CorpusRegistryEntry], Any] | None = None,
     ):
         if maximum_nodes <= 0 or maximum_relationships <= 0:
             raise ValueError("Neo4j capacity limits must be positive.")
@@ -104,7 +100,6 @@ class CorpusIngestionManager:
         self.chunker_factory = chunker_factory or (lambda: HierarchicalChunker(load_minilm_tokenizer()))
         self.maximum_nodes = maximum_nodes
         self.maximum_relationships = maximum_relationships
-        self.graph_worker_factory = graph_worker_factory or self._graph_worker
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="corpus-ingestion")
         self._records: dict[str, IngestionRecord] = {}
         self._active_corpora: set[str] = set()
@@ -138,58 +133,6 @@ class CorpusIngestionManager:
             self._active_corpora.add(record.corpus_key)
             self._save(entry, record)
             self._executor.submit(self._stage, entry, record)
-
-    def _graph_worker(self, store: Neo4jCorpusStore, entry: CorpusRegistryEntry) -> Any:
-        """Build the corpus's graph-extraction worker with the hosted-capacity guard."""
-        from notebooklm_graph_pipe.retrieval.graph_extraction import (
-            GraphCapacityError,
-            GraphExtractionWorker,
-        )
-
-        guarded_nodes = int(self.maximum_nodes * (1 - CAPACITY_HEADROOM))
-        guarded_relationships = int(self.maximum_relationships * (1 - CAPACITY_HEADROOM))
-
-        def capacity_guard(node_count: int, relationship_count: int) -> None:
-            capacity = store.capacity_counts()
-            nodes = capacity["nodes"] + node_count
-            relationships = capacity["relationships"] + relationship_count + node_count
-            if nodes >= guarded_nodes or relationships >= guarded_relationships:
-                raise GraphCapacityError(
-                    "Projected graph extraction exceeds capacity headroom: "
-                    f"nodes={nodes}/{guarded_nodes}, "
-                    f"relationships={relationships}/{guarded_relationships}"
-                )
-
-        from notebooklm_graph_pipe.retrieval.entity_vocabulary import EntityVocabulary
-
-        execution = getattr(entry.manifest, "execution", {}) or {}
-        root = entry.manifest_path.parent
-        vocabulary_path = (getattr(entry.manifest, "graph", {}) or {}).get("entity_vocabulary_path")
-        vocabulary = EntityVocabulary.from_path(root / vocabulary_path) if vocabulary_path else None
-        return GraphExtractionWorker.from_routing_config(
-            store,
-            self.runtimes.llm_routing_config,
-            capacity_guard=capacity_guard,
-            cache_path=str(root / str(execution.get("cache_path") or ".local/model-cache.sqlite3")),
-            metrics_path=str(root / str(execution.get("metrics_path") or ".local/model-metrics.jsonl")),
-            max_concurrency=int(execution.get("default_max_concurrency") or 4),
-            vocabulary=vocabulary,
-        )
-
-    def _extract_staged_graph(
-        self, store: Neo4jCorpusStore, entry: CorpusRegistryEntry, record: IngestionRecord
-    ) -> dict[str, Any]:
-        """Graph only this staged revision; failures stay visible to the evaluation context."""
-        worker = self.graph_worker_factory(store, entry)
-        passes: list[dict[str, int]] = []
-        for _ in range(GRAPH_EXTRACTION_PASSES):
-            summary = asyncio.run(
-                worker.run_batch(record.expected_parents, revision_id=record.revision_id)
-            )
-            passes.append(summary)
-            if summary["requested"] == 0 or summary["failed"] == 0:
-                break
-        return {"passes": passes}
 
     def _package_path(self, relative_path: str) -> Path:
         candidate = Path(relative_path)
@@ -316,8 +259,6 @@ class CorpusIngestionManager:
                 parent_embeddings=parent_vectors,
             )
             store.stage_compact_revision(document.document_id, document.revision_id, len(chunks.parents))
-            record.expected_parents = len(chunks.parents)
-            record.graph_extraction = self._extract_staged_graph(store, entry, record)
             source_key = next(
                 (
                     key
@@ -381,36 +322,18 @@ class CorpusIngestionManager:
         try:
             state = store.staged_revision_state(record.document_id, record.revision_id)
             capacity = store.capacity_counts()
-            failure_rows = store.staged_revision_failures(
-                record.document_id, record.revision_id
-            )
         finally:
             store.close()
         if not state or state.get("is_active") or state.get("status") != "STAGED":
             raise RuntimeError("Revision is not safely staged.")
         expected = record.expected_parents
-        completed = int(state.get("completed_parents") or 0)
         retrievable = int(state.get("retrievable_parents") or 0)
         node_headroom = (self.maximum_nodes - capacity["nodes"]) / self.maximum_nodes
         relationship_headroom = (
             self.maximum_relationships - capacity["relationships"]
         ) / self.maximum_relationships
-        failures = []
-        for row in failure_rows:
-            message = str(row.get("graph_error") or "")
-            prefix, separator, _detail = message.partition(":")
-            error_type = prefix if separator and prefix.isidentifier() else "UnknownError"
-            failures.append(
-                {
-                    "parent_id": str(row.get("parent_id") or ""),
-                    "attempts": int(row.get("attempts") or 0),
-                    "error_type": error_type,
-                    "error_sha256": hashlib.sha256(message.encode("utf-8")).hexdigest(),
-                    "message": message[:1000],
-                }
-            )
         return {
-            "schema_version": "graphscribe-staged-evaluation-context-v1",
+            "schema_version": "graphscribe-staged-evaluation-context-v2",
             "id": record.id,
             "corpus_key": record.corpus_key,
             "document_id": record.document_id,
@@ -421,9 +344,7 @@ class CorpusIngestionManager:
                 "maximum_nodes": self.maximum_nodes,
                 "maximum_relationships": self.maximum_relationships,
             },
-            "failures": failures,
             "metrics": {
-                "graph_expansion_ratio": completed / expected if expected else 0.0,
                 "capacity_headroom_ratio": max(
                     0.0, min(node_headroom, relationship_headroom)
                 ),
@@ -432,19 +353,18 @@ class CorpusIngestionManager:
         }
 
     def evaluate(self, record_id: str) -> IngestionRecord:
-        """Gate a staged revision on what is stored: every section, its graph state, and capacity."""
+        """Gate a staged revision on what is stored: every section's text and embedding, and capacity."""
         record = self.get(record_id)
         if record.status not in {"staged", "evaluated"} or not record.document_id or not record.revision_id:
             raise RuntimeError("Only a staged ingestion can be evaluated.")
         context = self.evaluation_context(record_id)
         state, metrics = context["state"], context["metrics"]
-        required = {"graph_expansion_ratio": 0.90, "capacity_headroom_ratio": CAPACITY_HEADROOM}
-        failures = [key for key, threshold in required.items() if metrics[key] < threshold]
+        failures = []
+        if metrics["capacity_headroom_ratio"] < CAPACITY_HEADROOM:
+            failures.append("capacity_headroom_ratio")
         if not metrics["source_canary_retrieved"]:
             failures.append("source_canary_retrieved")
-        if not state.get("graph_ready") or int(state.get("completed_parents") or 0) != record.expected_parents:
-            failures.append("graph_ready")
-        record.evaluation = {"passed": not failures, "failures": sorted(set(failures)), "metrics": metrics, "state": state}
+        record.evaluation = {"passed": not failures, "failures": failures, "metrics": metrics, "state": state}
         record.status = "evaluated"
         entry = self.registry.get(record.corpus_key)
         self._save(entry, record)

@@ -21,7 +21,6 @@ class Candidate:
     channel_ranks: dict[str, int] = field(default_factory=dict)
     rrf_score: float = 0.0
     reranker_score: float | None = None
-    graph_paths: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

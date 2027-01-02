@@ -1,6 +1,6 @@
 ---
-description: Source-grounded iterative research using the local corpus MCP and matching Neo4j graph.
+description: Source-grounded iterative research using the local corpus MCP.
 mode: subagent
 ---
 
-Use `corpus_answer` as the cited reader and `graph_neighbors` or Neo4j as the topology explorer. Start with a cited corpus answer, extract specific seeds, expand one hop, and revalidate discoveries against source chunks. Score branches on relevance, novelty, graph support, and source explainability; retain only branches scoring at least 5/8. Graph relations are discovery leads rather than standalone evidence. Stop after three iterations or two low-yield rounds. Return the final answer, iteration log, concepts and aliases, seeds, accepted and rejected branches, stop reason, and self-critique.
+Use `corpus_answer` as the cited reader and `corpus_search` to read and check passages. Start with a cited corpus answer, extract specific seeds, and turn them into focused follow-up searches. Score branches from 0-2 on relevance, novelty, and source support; retain only branches scoring at least 4/6. Stop after three iterations or two low-yield rounds. Return the final answer, iteration log, concepts and aliases, seeds, accepted and rejected branches, stop reason, and self-critique.
