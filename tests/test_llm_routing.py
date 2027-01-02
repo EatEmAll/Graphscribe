@@ -189,29 +189,10 @@ def test_sentence_transformer_model_path_is_repo_anchored(monkeypatch: pytest.Mo
     assert captured["model_path"] == str(LOCAL_MODEL_DIR)
 
 
-def test_only_the_evaluation_judge_can_be_a_command(tmp_path: Path) -> None:
+def test_no_role_can_be_an_external_command(tmp_path: Path) -> None:
     config_path = _write_config(
-        tmp_path,
-        {
-            "single_prompt": {
-                "evaluation_judge": {"client": "command", "command": ["/opt/judge", "--fixed"]},
-                "answer": {"client": "command", "command": ["/opt/judge"]},
-            }
-        },
+        tmp_path, {"single_prompt": {"evaluation_judge": {"client": "command", "command": ["/opt/judge"]}}}
     )
 
-    judge = routing.resolve_prompt_role(config_path, routing.EVALUATION_JUDGE_ROLE, default_client="codex")
-
-    assert judge == routing.PromptRoleConfig("command", "command", command=("/opt/judge", "--fixed"))
     with pytest.raises(ValueError, match="unsupported client"):
-        routing.resolve_prompt_role(config_path, routing.ANSWER_ROLE, default_client="genai", default_model="m")
-
-
-@pytest.mark.parametrize("command", [None, [], "judge --fixed", ["judge", ""]])
-def test_a_command_judge_needs_an_argument_list(tmp_path: Path, command: object) -> None:
-    config_path = _write_config(
-        tmp_path, {"single_prompt": {"evaluation_judge": {"client": "command", "command": command}}}
-    )
-
-    with pytest.raises(ValueError, match="JSON array of strings"):
         routing.resolve_prompt_role(config_path, routing.EVALUATION_JUDGE_ROLE, default_client="codex")

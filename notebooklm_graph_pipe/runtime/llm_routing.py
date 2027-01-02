@@ -27,8 +27,6 @@ class PromptRoleConfig:
     client: str
     model: str
     reasoning_effort: str | None = None
-    # argv of an external judge, for the "command" client only.
-    command: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -92,19 +90,10 @@ def resolve_prompt_role(
 ) -> PromptRoleConfig:
     config = load_routing_config(config_path)
     raw = _lookup_role(config, role) or {}
-    # "none" leaves a step without a model call, which only graph extraction supports. "command"
-    # hands the step to an external program, which only the evaluation judge supports.
-    allowed = SINGLE_PROMPT_CLIENTS | {GRAPH_EXTRACTION_ROLE: {"none"}, EVALUATION_JUDGE_ROLE: {"command"}}.get(
-        role, set()
-    )
+    # "none" leaves a step without a model call, which only graph extraction supports.
+    allowed = SINGLE_PROMPT_CLIENTS | ({"none"} if role == GRAPH_EXTRACTION_ROLE else set())
     client = _normalize_client(raw.get("client", default_client), allowed=allowed, role=role)
-    command: tuple[str, ...] = ()
-    if client == "command":
-        argv = raw.get("command")
-        if not isinstance(argv, list) or not argv or not all(isinstance(item, str) and item for item in argv):
-            raise ValueError(f"Role '{role}' command must be a non-empty JSON array of strings.")
-        command = tuple(argv)
-    if client in {"none", "command"}:
+    if client == "none":
         default_model = client
     model = str(raw.get("model", default_model) or "").strip()
     if not model:
@@ -118,7 +107,7 @@ def resolve_prompt_role(
         raise ValueError(f"Role '{role}' can only set reasoning_effort for a subscription CLI client.")
     if client == "claude" and reasoning_effort == "xhigh":
         raise ValueError(f"Role '{role}' cannot use xhigh reasoning_effort with Claude CLI.")
-    return PromptRoleConfig(client=client, model=model, reasoning_effort=reasoning_effort, command=command)
+    return PromptRoleConfig(client=client, model=model, reasoning_effort=reasoning_effort)
 
 
 def resolve_graph_build_embedding(

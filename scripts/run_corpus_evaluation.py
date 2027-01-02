@@ -13,12 +13,7 @@ if str(REPO_ROOT_PATH) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT_PATH))
 
 from notebooklm_graph_pipe.paths import REPO_ROOT
-from notebooklm_graph_pipe.runtime.llm_json_utils import (
-    JudgeCommandClient,
-    build_single_prompt_clients,
-    cli_timeout_seconds,
-    generate_json_payload,
-)
+from notebooklm_graph_pipe.runtime.llm_json_utils import build_single_prompt_clients, generate_json_payload
 from notebooklm_graph_pipe.runtime.llm_routing import (
     EVALUATION_JUDGE_ROLE,
     EVALUATION_QUESTION_ROLE,
@@ -102,17 +97,10 @@ class EvaluationModel:
             default_model="gpt-6-luna",
             default_reasoning_effort="medium",
         )
-        if judge_role.client == "command":
-            clients = build_single_prompt_clients(question_role.client)
-            clients["command"] = JudgeCommandClient(judge_role.command, cli_timeout_seconds())
-        else:
-            clients = build_single_prompt_clients(question_role.client, judge_role.client)
-        return cls(question_role, judge_role, clients)
+        return cls(question_role, judge_role, build_single_prompt_clients(question_role.client, judge_role.client))
 
-    def judge_identity(self) -> dict[str, Any] | None:
-        """Who judged: the routed model, or what the judge command reported (None before a call)."""
-        if self.judge_role.client == "command":
-            return self.clients["command"].judge
+    def judge_identity(self) -> dict[str, Any]:
+        """Who judged: the routed model."""
         return {
             "provider": self.judge_role.client,
             "model": self.judge_role.model,
@@ -124,9 +112,7 @@ class EvaluationModel:
         if not previous:
             # Another judge may have scored the stored rows; the report would name only this one.
             raise ValueError("The checkpoint does not name its judge; start a new report.")
-        if self.judge_role.client == "command":
-            self.clients["command"].judge = previous
-        elif previous != self.judge_identity():
+        if previous != self.judge_identity():
             raise ValueError(f"The checkpoint was judged by {previous}; route the same judge or start a new report.")
 
     def generate_questions(self, service: CorpusService, corpus_key: str) -> list[EvaluationQuestion]:

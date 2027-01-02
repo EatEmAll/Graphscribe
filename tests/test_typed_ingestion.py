@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from notebooklm_graph_pipe.ingestion.adapters import ExtractionContext, SourcePackage, SourcePackageAdapter
+from notebooklm_graph_pipe.ingestion.manifest import CorpusManifest, save_manifest
 from notebooklm_graph_pipe.ingestion.neo4j_store import Neo4jCorpusStore
 from notebooklm_graph_pipe.ingestion.ids import corpus_id
 from notebooklm_graph_pipe.ingestion.source_ledger import (
@@ -190,7 +191,17 @@ def test_staged_evaluation_context_is_measured_from_graph_state() -> None:
     ]
 
 
-def test_evaluate_persists_against_the_ingestion_corpus_entry() -> None:
+_STORED = {
+    "state": {"graph_ready": True, "completed_parents": 2},
+    "metrics": {
+        "graph_expansion_ratio": 1.0,
+        "capacity_headroom_ratio": 0.25,
+        "source_canary_retrieved": True,
+    },
+}
+
+
+def _evaluate(context: dict) -> SimpleNamespace:
     entry = object()
     saved: list[tuple[object, object]] = []
     record = SimpleNamespace(
@@ -205,30 +216,125 @@ def test_evaluate_persists_against_the_ingestion_corpus_entry() -> None:
     manager = object.__new__(CorpusIngestionManager)
     manager._records = {record.id: record}
     manager.registry = SimpleNamespace(get=lambda key: entry if key == "demo" else None)
-    manager.evaluation_context = lambda _record_id: {
-        "state": {"graph_ready": True, "completed_parents": 2},
-        "metrics": {
-            "graph_expansion_ratio": 1.0,
-            "capacity_headroom_ratio": 0.75,
-            "source_canary_retrieved": True,
-        },
-    }
-    manager._save = lambda saved_entry, saved_record: saved.append(
-        (saved_entry, saved_record)
-    )
+    manager.evaluation_context = lambda _record_id: context
+    manager._save = lambda saved_entry, saved_record: saved.append((saved_entry, saved_record))
+    result = manager.evaluate(record.id)
+    assert result is record and saved == [(entry, record)]
+    return record
 
-    result = manager.evaluate(
-        record.id,
-        {
-            "baseline_quality_ratio": 1.0,
-            "effective_citation_ratio": 1.0,
-            "unsupported_claim_delta": 0.0,
-        },
-    )
 
-    assert result.status == "evaluated"
-    assert result.evaluation["passed"] is True
-    assert saved == [(entry, record)]
+def test_evaluate_passes_a_stored_revision_and_persists_it() -> None:
+    record = _evaluate(_STORED)
+
+    assert record.status == "evaluated"
+    assert record.evaluation == {"passed": True, "failures": [], **_STORED}
+
+
+@pytest.mark.parametrize(
+    ("state", "metrics", "failure"),
+    [
+        ({}, {"source_canary_retrieved": False}, "source_canary_retrieved"),
+        ({}, {"capacity_headroom_ratio": 0.249}, "capacity_headroom_ratio"),
+        ({"graph_ready": False}, {}, "graph_ready"),
+        ({"completed_parents": 1}, {}, "graph_ready"),
+        ({}, {"graph_expansion_ratio": 0.89}, "graph_expansion_ratio"),
+    ],
+)
+def test_evaluate_refuses_a_revision_that_is_not_wholly_stored(state, metrics, failure) -> None:
+    record = _evaluate({"state": _STORED["state"] | state, "metrics": _STORED["metrics"] | metrics})
+
+    assert record.evaluation["passed"] is False
+    assert record.evaluation["failures"] == [failure]
+
+
+def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path: Path, monkeypatch) -> None:
+    import subprocess
+
+    from notebooklm_graph_pipe.retrieval.answering import GroundedAnswerer
+    from notebooklm_graph_pipe.runtime import llm_json_utils, model_adapters
+    from notebooklm_graph_pipe.runtime.model_executor import ModelExecutor
+
+    def no_model(*_args, **_kwargs):
+        raise AssertionError("adding a paper must call no model")
+
+    monkeypatch.setattr(subprocess, "run", no_model)
+    monkeypatch.setattr(llm_json_utils, "generate_json_payload", no_model)
+    monkeypatch.setattr(llm_json_utils, "build_single_prompt_clients", no_model)
+    monkeypatch.setattr(model_adapters.RoutedJsonAdapter, "__init__", no_model)
+    monkeypatch.setattr(ModelExecutor, "execute_json", no_model)
+    monkeypatch.setattr(GroundedAnswerer, "answer", no_model)
+
+    class Store:
+        activated: list[str] = []
+
+        def resolve_ledger_source(self, identity):
+            return None
+
+        def active_revision_for_document(self, document_id):
+            return None
+
+        def assert_existing_corpus(self, *_args):
+            pass
+
+        def assert_embedding_fingerprint(self, *_args):
+            pass
+
+        def begin_compact_revision(self, **_kwargs):
+            pass
+
+        def stage_compact_revision(self, *_args):
+            pass
+
+        def staged_revision_state(self, document_id, revision_id):
+            return {"status": "STAGED", "graph_ready": True, "completed_parents": 1,
+                    "retrievable_parents": 1, "is_active": False}
+
+        def staged_revision_failures(self, *_args):
+            return []
+
+        def capacity_counts(self):
+            return {"nodes": 1, "relationships": 1}
+
+        def activate_compact_revision(self, document_id, *_args, **_kwargs):
+            self.activated.append(document_id)
+
+        def close(self):
+            pass
+
+    package = make_package(tmp_path / "ingestion" / "package")
+    manifest = CorpusManifest(
+        corpus_id("demo"), "demo", "Demo", {"database": "neo4j"}, retrieval_unit="parent",
+        retrieval_vector_index="parent_embedding_v1", retrieval_keyword_index="parent_keyword_v1",
+    )
+    save_manifest(tmp_path / "registry" / "demo" / "manifest.json", manifest)
+
+    async def run_batch(limit, *, revision_id):
+        return {"requested": limit, "failed": 0}
+
+    chunks = SimpleNamespace(
+        parents=[SimpleNamespace(id="parent")],
+        children=[SimpleNamespace(parent_id="parent", text="Mechanism", token_count=1)],
+    )
+    manager = CorpusIngestionManager(
+        CorpusRegistry(tmp_path / "registry"),
+        SimpleNamespace(get=lambda _entry: SimpleNamespace(driver="driver"), get_answerer=no_model),
+        tmp_path / "ingestion",
+        store_factory=lambda *_args, **_kwargs: Store(),
+        embedder_factory=lambda: SimpleNamespace(
+            fingerprint="f", embed_documents=lambda texts: [[1.0] for _ in texts]
+        ),
+        chunker_factory=lambda: SimpleNamespace(chunk=lambda _document: chunks),
+        graph_worker_factory=lambda *_args: SimpleNamespace(run_batch=run_batch),
+    )
+    record = manager.submit(
+        "demo", idempotency_key="k", package_sha256=package_digest(package), package_path="package"
+    )
+    manager._executor.shutdown(wait=True)
+
+    assert (record.status, record.error) == ("staged", "")
+    assert manager.evaluate(record.id).evaluation["passed"] is True
+    assert manager.accept(record.id).status == "accepted"
+    assert Store.activated == [record.document_id]
 
 
 def test_staged_revision_failures_are_scoped_and_failed_only() -> None:
@@ -526,34 +632,25 @@ def test_staging_extracts_the_graph_of_only_its_revision() -> None:
     assert [item["failed"] for item in result["passes"]] == [1, 0]
 
 
-def test_measurement_reports_do_not_break_record_reload(tmp_path: Path) -> None:
-    registry_root = tmp_path / "registry"
-    corpus_dir = registry_root / "demo"
-    (corpus_dir / "ingestions").mkdir(parents=True)
-    entry = SimpleNamespace(key="demo", manifest_path=corpus_dir / "manifest.json")
+def test_a_record_stored_with_a_measurement_still_loads(tmp_path: Path) -> None:
+    corpus_dir = tmp_path / "registry" / "demo"
+    (corpus_dir / "ingestions" / "measurements").mkdir(parents=True)
     record = {
         "id": "ingestion", "corpus_key": "demo", "idempotency_key": "k",
-        "package_sha256": "a" * 64, "package_path": "p", "status": "staged",
+        "package_sha256": "a" * 64, "package_path": "p", "status": "accepted",
         "created_at": "t", "updated_at": "t", "document_id": "document",
-        "revision_id": "revision",
+        "revision_id": "revision", "measurement": {"report_sha256": "b" * 64, "judge": None},
     }
     (corpus_dir / "ingestions" / "ingestion.json").write_text(json.dumps(record), encoding="utf-8")
+    (corpus_dir / "ingestions" / "measurements" / "ingestion.json").write_text("{}", encoding="utf-8")
     manager = object.__new__(CorpusIngestionManager)
-    manager.registry = SimpleNamespace(root=registry_root, get=lambda _key: entry)
+    manager.registry = SimpleNamespace(root=tmp_path / "registry")
     manager._records = {}
+
     manager._load_records()
 
-    binding = manager.record_measurement(
-        "ingestion", {"question_set_sha256": "q", "metrics": {"baseline_quality_ratio": 1.0}}
-    )
-    reloaded = object.__new__(CorpusIngestionManager)
-    reloaded.registry = manager.registry
-    reloaded._records = {}
-    reloaded._load_records()
-
-    report = corpus_dir / "ingestions" / "measurements" / "ingestion.json"
-    assert hashlib.sha256(report.read_bytes()).hexdigest() == binding["report_sha256"]
-    assert reloaded._records["ingestion"].measurement["question_set_sha256"] == "q"
+    assert set(manager._records) == {"ingestion"}
+    assert manager.get("ingestion").measurement == record["measurement"]
 
 
 def test_rollback_refuses_a_revision_that_a_later_ingestion_activated() -> None:

@@ -74,6 +74,7 @@ class IngestionRecord:
     ledger_match: dict[str, Any] | None = None
     evaluation: dict[str, Any] = field(default_factory=dict)
     graph_extraction: dict[str, Any] = field(default_factory=dict)
+    # Written by a removed step. Stored records still carry it, and loading passes every key.
     measurement: dict[str, Any] = field(default_factory=dict)
     rollback_cleanups: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
@@ -363,7 +364,7 @@ class CorpusIngestionManager:
             raise KeyError(f"Ingestion not found: {record_id}") from exc
 
     def evaluation_context(self, record_id: str) -> dict[str, Any]:
-        """Measure the staged-only metrics that an ingestion caller cannot attest."""
+        """Measure what is stored of the staged revision, and the remaining capacity."""
         record = self.get(record_id)
         if (
             record.status not in {"staged", "evaluated"}
@@ -430,55 +431,16 @@ class CorpusIngestionManager:
             },
         }
 
-    def staged_preview(self, record_id: str) -> tuple[IngestionRecord, CorpusRegistryEntry]:
-        """Return a staged record and its corpus entry for a read-only preview measurement."""
-        record = self.get(record_id)
-        if record.status not in {"staged", "evaluated"} or not record.document_id or not record.revision_id:
-            raise RuntimeError("Only a staged ingestion can be measured.")
-        return record, self.registry.get(record.corpus_key)
-
-    def record_measurement(self, record_id: str, measurement: dict[str, Any]) -> dict[str, Any]:
-        """Persist the full measurement report beside the record and bind its digest."""
-        record, entry = self.staged_preview(record_id)
-        payload = json.dumps(measurement, indent=2, sort_keys=True, ensure_ascii=False)
-        # A subdirectory keeps reports out of the record glob in ``_load_records``.
-        path = self._record_path(entry, record.id).parent / "measurements" / f"{record.id}.json"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(payload, encoding="utf-8")
-        temporary.replace(path)
-        record.measurement = {
-            "report_sha256": hashlib.sha256(payload.encode("utf-8")).hexdigest(),
-            "question_set_sha256": measurement["question_set_sha256"],
-            "judge": measurement.get("judge"),
-            "metrics": measurement["metrics"],
-            "measured_at": utc_now(),
-        }
-        self._save(entry, record)
-        return record.measurement
-
-    def evaluate(self, record_id: str, metrics: dict[str, Any]) -> IngestionRecord:
-        import math
-
+    def evaluate(self, record_id: str) -> IngestionRecord:
+        """Gate a staged revision on what is stored: every section, its graph state, and capacity."""
         record = self.get(record_id)
         if record.status not in {"staged", "evaluated"} or not record.document_id or not record.revision_id:
             raise RuntimeError("Only a staged ingestion can be evaluated.")
         context = self.evaluation_context(record_id)
-        state = context["state"]
-        metrics = {**metrics, **context["metrics"]}
-        required = {
-            "baseline_quality_ratio": 0.95,
-            "effective_citation_ratio": 1.0,
-            "graph_expansion_ratio": 0.90,
-            "capacity_headroom_ratio": 0.25,
-        }
-        numeric = [*required, "unsupported_claim_delta"]
-        if any(not math.isfinite(float(metrics.get(key, float("nan")))) for key in numeric):
-            raise ValueError("Evaluation metrics must be finite.")
-        failures = [key for key, threshold in required.items() if float(metrics.get(key, -1)) < threshold]
-        if float(metrics.get("unsupported_claim_delta", 1)) > 0:
-            failures.append("unsupported_claim_delta")
-        if not bool(metrics.get("source_canary_retrieved")):
+        state, metrics = context["state"], context["metrics"]
+        required = {"graph_expansion_ratio": 0.90, "capacity_headroom_ratio": CAPACITY_HEADROOM}
+        failures = [key for key, threshold in required.items() if metrics[key] < threshold]
+        if not metrics["source_canary_retrieved"]:
             failures.append("source_canary_retrieved")
         if not state.get("graph_ready") or int(state.get("completed_parents") or 0) != record.expected_parents:
             failures.append("graph_ready")
