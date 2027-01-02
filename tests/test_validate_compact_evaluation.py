@@ -36,3 +36,14 @@ def test_compact_evaluation_fails_the_quality_gate() -> None:
 
     assert result["gates"]["quality"] is False
     assert result["passed"] is False
+
+
+def test_an_older_report_is_compared_on_its_hybrid_judgments_only() -> None:
+    baseline = _report(20, unsupported=2)
+    for row in baseline["questions"]:
+        row["judgments"]["graph_hybrid"] = {"total_score": 5, "unsupported_claim_count": 2}
+
+    result = compare_evaluations(baseline, _report(20, unsupported=4))
+
+    assert result["quality_ratio"] == 1.0
+    assert result["gates"]["unsupported_claims"] is False

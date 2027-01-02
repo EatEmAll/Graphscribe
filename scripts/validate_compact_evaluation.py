@@ -11,12 +11,13 @@ def _evaluation_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
     return list(report.get("questions") or [])
 
 
+def _judgments(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The hybrid judgment of each question. Older reports also judged a mode that no longer exists."""
+    return [row["judgments"]["hybrid"] for row in rows if "hybrid" in (row.get("judgments") or {})]
+
+
 def _mean_score(rows: list[dict[str, Any]]) -> float:
-    scores = [
-        float(judgment["total_score"])
-        for row in rows
-        for judgment in (row.get("judgments") or {}).values()
-    ]
+    scores = [float(judgment["total_score"]) for judgment in _judgments(rows)]
     return sum(scores) / len(scores) if scores else 0.0
 
 
@@ -59,13 +60,11 @@ def compare_evaluations(
     citation_gate = bool(citation_values) and all(value == 1.0 for value in citation_values)
     baseline_unsupported = sum(
         int(judgment.get("unsupported_claim_count") or 0)
-        for row in baseline_rows
-        for judgment in (row.get("judgments") or {}).values()
+        for judgment in _judgments(baseline_rows)
     )
     candidate_unsupported = sum(
         int(judgment.get("unsupported_claim_count") or 0)
-        for row in candidate_rows
-        for judgment in (row.get("judgments") or {}).values()
+        for judgment in _judgments(candidate_rows)
     )
     gates = {
         "same_questions": same_questions,
