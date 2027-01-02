@@ -248,6 +248,7 @@ def test_evaluate_refuses_a_revision_that_is_not_wholly_stored(state, metrics, f
 
 
 def test_a_paper_is_staged_evaluated_and_accepted_without_a_model_call(tmp_path: Path, monkeypatch) -> None:
+    """Graph extraction is faked here; ``test_entity_vocabulary.py`` runs its real worker routed to "none"."""
     import subprocess
 
     from notebooklm_graph_pipe.retrieval.answering import GroundedAnswerer

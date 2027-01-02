@@ -110,7 +110,7 @@ Typed source-package ingestion uses the separate write token (`--write-token-pat
 
 - `POST /v1/corpora/{key}/ingestions` stages a package. Staging embeds the parents and extracts the graph of that revision only, with the capacity-headroom guard; the revision stays invisible to active search.
 - `GET /v1/ingestions/{id}` and `GET /v1/ingestions/{id}/evaluation-context` report status and the measured graph, canary, and capacity metrics.
-- `POST /v1/ingestions/{id}:evaluate` takes no body. It passes a staged revision when every parent is stored, embedded and retrievable, its graph state is complete, and the database keeps 25% headroom. No model answers or judges anything. `:accept` activates a passing revision atomically.
+- `POST /v1/ingestions/{id}:evaluate` takes no body. It passes a staged revision when every parent is stored with its text and embedding, its graph state is complete, and the database keeps 25% headroom. No model answers or judges anything. `:accept` activates a passing revision atomically.
 - `POST /v1/ingestions/{id}:rollback` retires a pre-acceptance revision and removes a `Document` left with no revision. Repeating it on a rolled-back ingestion reruns only that cleanup.
 
 Retrieval modes are `vector`, `lexical`, `hybrid`, and `graph_hybrid`. `graph_hybrid` is the default. These four are the only accepted values; any other `mode` is rejected with `Unsupported retrieval mode`. Evaluation output and prose elsewhere call `hybrid` "text-hybrid" to contrast it with `graph_hybrid`, but `hybrid` is the value the API accepts.
@@ -147,7 +147,7 @@ The evaluator records both answers, deterministic citation-validity metrics, a f
 
 ### Evaluation judge
 
-`single_prompt.evaluation_judge` defaults to `gpt-6-luna` at medium effort through the `codex` client. Only the evaluation scripts use it; adding a source calls no judge.
+`single_prompt.evaluation_judge` defaults to `gpt-6-luna` at medium effort through the `codex` client. Only the evaluation scripts use it; adding a source calls no judge. `LLM_CLI_TIMEOUT_SECONDS` (default 600) bounds each `codex` or `claude` call.
 
 ## Updates, failure handling, and deletion
 
