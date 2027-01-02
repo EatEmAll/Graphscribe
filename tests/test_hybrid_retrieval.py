@@ -402,6 +402,47 @@ def test_backend_rejects_unsafe_index_names() -> None:
         Neo4jRetrievalBackend(object(), "neo4j", "corpus", vector_index="bad-name")
 
 
+def test_every_search_reads_only_active_revisions_of_ready_documents() -> None:
+    from types import SimpleNamespace
+
+    from notebooklm_graph_pipe.retrieval.neo4j_backend import Neo4jRetrievalBackend
+
+    queries: list[str] = []
+
+    class Rows(list):
+        def single(self):
+            return {"count": 0}
+
+    class Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def run(self, query, **parameters):
+            queries.append(query)
+            return Rows()
+
+    backend = Neo4jRetrievalBackend(
+        SimpleNamespace(session=lambda **kwargs: Session()), "neo4j", "corpus", retrieval_unit="parent",
+        vector_index="parent_embedding_v1", keyword_index="parent_keyword_v1",
+    )
+    backend.vector_search([0.0], 5)
+    backend.lexical_search("question", 5)
+    backend.graph_expand(["p"], 1, 5)
+    backend.parent_contexts(["p"])
+
+    searches = [query for query in queries if "$corpus_id" in query]
+    assert len(searches) == 4
+    for query in searches:
+        assert "-[:ACTIVE_REVISION]->(revision:DocumentRevision)" in query or (
+            "(revision:DocumentRevision)<-[:ACTIVE_REVISION]-(document:Document)" in query
+        )
+        assert "document.status = 'READY'" in query
+        assert "HAS_REVISION" not in query
+
+
 def test_cross_encoder_reranker_loads_the_pinned_id_and_revision(monkeypatch: pytest.MonkeyPatch) -> None:
     import sentence_transformers
 
