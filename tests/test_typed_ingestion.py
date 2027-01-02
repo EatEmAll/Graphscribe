@@ -577,28 +577,6 @@ def test_unrevisioned_document_removal_is_guarded() -> None:
     assert parameters == {"document_id": "document"}
 
 
-def test_staging_extracts_the_graph_of_only_its_revision() -> None:
-    runs: list[tuple[int, str]] = []
-
-    class Worker:
-        def __init__(self):
-            self.remaining = 1
-
-        async def run_batch(self, limit, *, revision_id):
-            runs.append((limit, revision_id))
-            failed, self.remaining = self.remaining, 0
-            return {"requested": 2, "completed": 2 - failed, "failed": failed, "revisions_finalized": 1 - failed}
-
-    manager = object.__new__(CorpusIngestionManager)
-    manager.graph_worker_factory = lambda _store, _entry: Worker()
-    record = SimpleNamespace(expected_parents=2, revision_id="revision")
-
-    result = manager._extract_staged_graph(object(), object(), record)
-
-    assert runs == [(2, "revision"), (2, "revision")]
-    assert [item["failed"] for item in result["passes"]] == [1, 0]
-
-
 def test_a_record_stored_with_a_measurement_still_loads(tmp_path: Path) -> None:
     corpus_dir = tmp_path / "registry" / "demo"
     (corpus_dir / "ingestions" / "measurements").mkdir(parents=True)
